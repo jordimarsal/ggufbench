@@ -142,6 +142,11 @@ ALLOWED_MODEL_FLAGS = {
     # reasoning: some GGUF templates put the answer in reasoning_content
     # (empty content) — none keeps <think>+answer in content for extraction
     "--reasoning-format",
+    # reasoning effort: the level the chat template itself exposes (e.g. inkling2's
+    # reasoning_effort 0.0-0.99, effort_map none/minimal/low/medium/high/xhigh/max).
+    # A card that documents an effort knob declares it here: it is "the model runs as
+    # its authors intend" (SPEC §2), the same reason the sampler is declarable.
+    "--reasoning-effort",
     # sampling. The whole sampler a card recommends must be declarable here: the profile is
     # where "the model runs as its authors intend" lives (SPEC §2), and llama.cpp takes any
     # parameter the command line does not set from the GGUF's own `general.sampling.*`
