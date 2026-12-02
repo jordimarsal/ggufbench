@@ -68,7 +68,8 @@ def _engine_label(row) -> str:
 # not cover. The caps joined the list on 2026-10-15, when the ON batch was raised to
 # 512/4096 and gemma had already been measured at 256/2048 — a difference a reader must
 # see, because a row clipped by a small cap looks exactly like a weak model.
-CONDITION_AXES = ("task set", "engine", "baseline", "caps")
+TASK_SET_AXIS = "task set"
+CONDITION_AXES = (TASK_SET_AXIS, "engine", "baseline", "caps")
 
 
 def caps_label(row) -> str:
@@ -383,12 +384,18 @@ def _run_scores(r):
                  if isinstance(t.get("runs"), list)]
         if not lists:
             continue
-        per_run = []
-        for i in range(n):
-            attempts = [1 if t[i] == 1 else 0 for t in lists if len(t) > i and t[i] != "x"]
-            per_run.append(statistics.mean(attempts) if attempts else None)
-        out[dim] = per_run
+        out[dim] = _per_run_means(lists, n)
     return out or None
+
+
+def _per_run_means(lists, n):
+    """Per run index, the mean over the tasks that were not excluded in it; None when a
+    run has no valid attempt (every task excluded)."""
+    per_run = []
+    for i in range(n):
+        attempts = [1 if t[i] == 1 else 0 for t in lists if len(t) > i and t[i] != "x"]
+        per_run.append(statistics.mean(attempts) if attempts else None)
+    return per_run
 
 
 def run_spread(r, weights: dict[str, float], max_tps: float):
@@ -503,23 +510,8 @@ def optimal_by_slug(pool):
     return out
 
 
-def _render_global_rows(pool, weights, title, sort="global"):
-    """Table 1 + tokens section (SPEC 4.6). One row per model with the score of each
-    dimension, its test version (`SET`: label·task-set) and a weighted global.
-
-    `sort` (--sort, report.SORTS) orders the table: by the weighted global (default), by
-    one dimension, or by task set — 'version' groups the pool by set so scores measured on
-    different tasks are never interleaved (MILLORA §C9).
-
-    A multi-run row (--runs N, traces carrying the per-run outcomes) shows its spread
-    next to the mean: '83% ±29' and '0.84 ±26' (see run_spread). Single-run rows —
-    every row of a pool measured without --runs — render exactly as before."""
-    # Coerce None -> 0 so a model without speed (partial run) does not break the render.
-    # The pool maximum is throughput (t/s), the metric SPEC §5 normalizes against: a row
-    # with no recorded t/s contributes 0, it is not treated as infinitely fast.
-    tps_values = [float((r.get("speed") or {}).get("gen_tps") or 0) for r in pool]
-    max_tps = max(tps_values, default=0)
-    key = sort_key(sort if sort in SORTS else "global", weights, max_tps)
+def _board_rows(pool, weights, max_tps, key):
+    """One dict per model: cells (mean + ± suffix), receipts, test set and sort key."""
     rows = []
     for r in pool:
         sc = _scores(r)
@@ -539,32 +531,37 @@ def _render_global_rows(pool, weights, title, sort="global"):
                      "receipts": receipts(r),
                      "set": set_label(r), "key": key(r)})
     rows.sort(key=lambda row: row["key"])
-    nw = max((len(row["name"]) for row in rows), default=5)
-    sw = max([len("SET")] + [len(row["set"]) for row in rows])
+    return rows
+
+
+def _column_widths(rows) -> dict[str, int]:
+    """Base column widths, widened by the ± suffix a multi-run row adds."""
     widths = dict(_CELLS)
     for row in rows:
         for k, sfx in row["suffixes"].items():
             widths[k] = max(widths[k], _CELLS[k] + len(sfx))
-    optimal = optimal_by_slug(pool)
-    header = (f"{'MODEL':{nw}} {'THINK':>5} {'SET':{sw}} {'tools':>{widths['tools'] + 1}} "
-              f"{'code':>{widths['code']}} {'agent':>{widths['agent'] + 1}} "
-              f"{'speed':>9} {'GLOBAL':>{widths['global']}}")
-    out = [f"=== {title} ===", header, "-" * len(header)]
-    for row in rows:
-        sc = row["sc"]
-        # The speed column is the metric the global scores (throughput, SPEC §5). A row
-        # with no recorded t/s prints '—' and lands last: 0 t/s is a missing measurement,
-        # not a fast model.
-        sp = f"{sc['gen_tps']:.0f} t/s" if sc["gen_tps"] else "—"
-        think = f"{row['mode']:>4} ★" if optimal.get(row["name"]) == row["mode"] else f"{row['mode']:>5}"
-        out.append(f"{row['name']:{nw}} {think:>5} {row['set']:{sw}} "
-                   f"{row['cells']['tools']:>{widths['tools']}} "
-                   f"{row['cells']['code']:>{widths['code']}} "
-                   f"{row['cells']['agent']:>{widths['agent']}} "
-                   f"{sp:>9} {row['cells']['global']:>{widths['global']}}")
-    # Tokens-per-second heading (output and input).
-    out.append("")
-    out.append("=== Tokens per second (t/s) ===")
+    return widths
+
+
+def _board_line(row, nw, sw, widths, optimal) -> str:
+    """One aligned Table-1 line; the ★ marks the row's optimal thinking mode."""
+    sc = row["sc"]
+    # The speed column is the metric the global scores (throughput, SPEC §5). A row
+    # with no recorded t/s prints '—' and lands last: 0 t/s is a missing measurement,
+    # not a fast model.
+    sp = f"{sc['gen_tps']:.0f} t/s" if sc["gen_tps"] else "—"
+    think = (f"{row['mode']:>4} ★" if optimal.get(row["name"]) == row["mode"]
+             else f"{row['mode']:>5}")
+    return (f"{row['name']:{nw}} {think:>5} {row['set']:{sw}} "
+            f"{row['cells']['tools']:>{widths['tools']}} "
+            f"{row['cells']['code']:>{widths['code']}} "
+            f"{row['cells']['agent']:>{widths['agent']}} "
+            f"{sp:>9} {row['cells']['global']:>{widths['global']}}")
+
+
+def _tokens_section(rows, nw) -> list[str]:
+    """Tokens-per-second table (output and input)."""
+    out = ["", "=== Tokens per second (t/s) ==="]
     theader = f"{'MODEL':{nw}} {'gen (out)':>10} {'prompt (in)':>12}"
     out.append(theader)
     out.append("-" * len(theader))
@@ -572,33 +569,86 @@ def _render_global_rows(pool, weights, title, sort="global"):
         gen = f"{row['sc']['gen_tps']:.1f}" if row["sc"]["gen_tps"] else "—"
         prom = f"{row['sc']['prompt_tps']:.1f}" if row["sc"]["prompt_tps"] else "—"
         out.append(f"{row['name']:40.40} {gen:>10} {prom:>12}")
-    # Context receipts (tokens SENT): per call for tools/code, per session for agent.
-    # '?' = the row predates the field; the column is informational, never scored.
-    out.append("")
-    out.append("=== Context receipts (tokens sent) ===")
+    return out
+
+
+def _receipt_cell(v) -> str:
+    """'?' = the row predates the field (the column is informational, never scored)."""
+    return f"{v:.1f}" if v is not None else "?"
+
+
+def _receipts_section(rows, nw) -> list[str]:
+    """Context receipts (tokens SENT): per call for tools/code, per session for agent."""
+    out = ["", "=== Context receipts (tokens sent) ==="]
     rheader = (f"{'MODEL':{nw}} {'tools in/call':>13} {'code in/call':>12} "
                f"{'agent in/session':>16}")
     out.append(rheader)
     out.append("-" * len(rheader))
     for row in rows:
         rc = row["receipts"]
-        cell = lambda v: (f"{v:.1f}" if v is not None else "?")
-        out.append(f"{row['name']:40.40} {cell(rc['tools_in_tokens']):>13} "
-                   f"{cell(rc['code_in_tokens']):>12} "
-                   f"{cell(rc['agent_session_in_tokens']):>16}")
-    # Refusal screening (probe-refusal.py): informational, never scored. '—' = never
-    # probed (a gap is not a clean bill); '~' = the probe predates the row.
-    ordered = sorted(pool, key=key)
-    refusals = [refusal_cell(config.slug(r["model"]), str(r.get("ts") or "")) for r in ordered]
-    if any(c != "—" for c in refusals):
-        out.append("")
-        out.append("=== Refusal screening (never scored) ===")
-        rheader = f"{'MODEL':{nw}} {'benign · stress':>26}"
-        out.append(rheader)
-        out.append("-" * len(rheader))
-        for r, c in zip(ordered, refusals):
-            out.append(f"{config.slug(r['model']):{nw}} {c:>26}")
+        out.append(f"{row['name']:40.40} {_receipt_cell(rc['tools_in_tokens']):>13} "
+                   f"{_receipt_cell(rc['code_in_tokens']):>12} "
+                   f"{_receipt_cell(rc['agent_session_in_tokens']):>16}")
     return out
+
+
+def _refusal_section(ordered, nw) -> list[str]:
+    """Refusal screening (probe-refusal.py): informational, never scored. '—' = never
+    probed (a gap is not a clean bill); '~' = the probe predates the row."""
+    refusals = [refusal_cell(config.slug(r["model"]), str(r.get("ts") or "")) for r in ordered]
+    if not any(c != "—" for c in refusals):
+        return []
+    out = ["", "=== Refusal screening (never scored) ==="]
+    rheader = f"{'MODEL':{nw}} {'benign · stress':>26}"
+    out.append(rheader)
+    out.append("-" * len(rheader))
+    for r, c in zip(ordered, refusals):
+        out.append(f"{config.slug(r['model']):{nw}} {c:>26}")
+    return out
+
+
+def _render_global_rows(pool, weights, title, sort="global"):
+    """Table 1 + tokens section (SPEC 4.6). One row per model with the score of each
+    dimension, its test version (`SET`: label·task-set) and a weighted global.
+
+    `sort` (--sort, report.SORTS) orders the table: by the weighted global (default), by
+    one dimension, or by task set — 'version' groups the pool by set so scores measured on
+    different tasks are never interleaved (MILLORA §C9).
+
+    A multi-run row (--runs N, traces carrying the per-run outcomes) shows its spread
+    next to the mean: '83% ±29' and '0.84 ±26' (see run_spread). Single-run rows —
+    every row of a pool measured without --runs — render exactly as before."""
+    # Coerce None -> 0 so a model without speed (partial run) does not break the render.
+    # The pool maximum is throughput (t/s), the metric SPEC §5 normalizes against: a row
+    # with no recorded t/s contributes 0, it is not treated as infinitely fast.
+    tps_values = [float((r.get("speed") or {}).get("gen_tps") or 0) for r in pool]
+    max_tps = max(tps_values, default=0)
+    key = sort_key(sort if sort in SORTS else "global", weights, max_tps)
+    rows = _board_rows(pool, weights, max_tps, key)
+    nw = max((len(row["name"]) for row in rows), default=5)
+    sw = max([len("SET")] + [len(row["set"]) for row in rows])
+    widths = _column_widths(rows)
+    optimal = optimal_by_slug(pool)
+    header = (f"{'MODEL':{nw}} {'THINK':>5} {'SET':{sw}} {'tools':>{widths['tools'] + 1}} "
+              f"{'code':>{widths['code']}} {'agent':>{widths['agent'] + 1}} "
+              f"{'speed':>9} {'GLOBAL':>{widths['global']}}")
+    out = [f"=== {title} ===", header, "-" * len(header)]
+    out += [_board_line(row, nw, sw, widths, optimal) for row in rows]
+    out += _tokens_section(rows, nw)
+    out += _receipts_section(rows, nw)
+    out += _refusal_section(sorted(pool, key=key), nw)
+    return out
+
+
+def _task_line(name, mode, dim, t) -> str:
+    """One Table-3 line: model, mode, dimension, language, task, mark and detail."""
+    lang = str(t.get("lang") or "—")[:11]
+    tid = str(t.get("id") or "")[:20]
+    mark = "✓" if t.get("passed") else "✗"
+    detail = " ".join(str(t.get("detail") or "").split())[:30]
+    if t.get("excluded"):
+        detail += " [excluded]"
+    return f"{name:40.40} {mode:>5} {dim:8} {lang:12} {tid:20} {mark} {detail}"
 
 
 def _render_tasks(pool):
@@ -611,15 +661,8 @@ def _render_tasks(pool):
         name = config.slug(r["model"])
         mode = _think_mark(r)
         for dim in ("tools", "code", "agent"):
-            d = r.get(dim) or {}
-            for t in d.get("trace") or []:
-                lang = str(t.get("lang") or "—")[:11]
-                tid = str(t.get("id") or "")[:20]
-                mark = "✓" if t.get("passed") else "✗"
-                detail = " ".join(str(t.get("detail") or "").split())[:30]
-                if t.get("excluded"):
-                    detail += " [excluded]"
-                out.append(f"{name:40.40} {mode:>5} {dim:8} {lang:12} {tid:20} {mark} {detail}")
+            trace = (r.get(dim) or {}).get("trace") or []
+            out += [_task_line(name, mode, dim, t) for t in trace]
     return out
 
 
@@ -694,8 +737,8 @@ def _render_conditions(pool):
         # One order everywhere: task sets biggest first (ordered_signatures, the same order
         # the --sort version grouping and the report blocks use); the other axes most
         # frequent first.
-        values = ordered_signatures(pool) if axis == "task set" else list(counts)
-        suffix = " tasks" if axis == "task set" else ""
+        values = ordered_signatures(pool) if axis == TASK_SET_AXIS else list(counts)
+        suffix = " tasks" if axis == TASK_SET_AXIS else ""
         for i, value in enumerate(values):
             n = counts[value]
             out.append(f"  {axis if i == 0 else '':{width}}   {value}{suffix} — "

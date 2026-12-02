@@ -144,7 +144,7 @@ class TestReport(unittest.TestCase):
         r["agent"]["avg_session_in_tokens"] = 1000.0
         rc = report.receipts(r)
         self.assertEqual(rc["tools_in_tokens"], 10.0)
-        self.assertEqual(rc["code_in_tokens"], None)   # the board shows the AVG, not the median
+        self.assertIsNone(rc["code_in_tokens"])         # the board shows the AVG, not the median
         self.assertEqual(rc["agent_session_in_tokens"], 1000.0)
 
     def test_render_has_context_receipts_section(self):

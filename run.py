@@ -108,7 +108,8 @@ def _stable_model_path(model_path):
         return str(model_path)
 
 
-def warmup(client_mod, model_url, n=3, extra=None):
+def warmup(model_url, n=3, extra=None):
+    """Warm every model with the same few calls, timing them (best effort)."""
     times = []
     for i in range(n):
         start = datetime.datetime.now()
@@ -200,7 +201,7 @@ def _level_for_code(dims, level):
     return level
 
 
-def _bench_one(model_path, pool, dims, lang_filter, port, quick=False, engine="llama",
+def _bench_one(model_path, dims, lang_filter, port, quick=False, engine="llama",
                level=None, thinking=None, runs=1, context_mode="fixed",
                tools_max_tokens=None, agent_max_tokens=None):
     if thinking is None:
@@ -229,7 +230,7 @@ def _bench_one(model_path, pool, dims, lang_filter, port, quick=False, engine="l
         extra = config.thinking_body(engine, thinking)
 
         c = ClientWrapper(model_url, extra)
-        times = warmup(c, model_url, n=3, extra=extra)
+        times = warmup(model_url, n=3, extra=extra)
         applied, note = _check_thinking_applied(model_url, engine, thinking)
         result = {"model": mid, "engine": engine, "thinking": thinking,
                   "ts": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -500,22 +501,67 @@ def _write_compare(specs):
     print(f"→ compare: {out}", file=sys.stderr, flush=True)
 
 
+def _granularity(args) -> str:
+    """--verbose adds Table 2 (per-language); --info adds Table 3 (per-task detail).
+    They are independent and can be combined (--verbose + --task = Tables 1+2+3)."""
+    if args.verbose:
+        return "verbose"
+    if args.info:
+        return "info"
+    return "default"
+
+
+def _forget(term) -> None:
+    """--forget: removes every pool row of that model, saying what actually happened."""
+    removed = R.forget(term)
+    if removed:
+        print(f"removed {removed} model(s) from the pool", file=sys.stderr, flush=True)
+    else:
+        print(f"no model matching '{term}' found", file=sys.stderr, flush=True)
+
+
+def _summary_line(res, model_path, args) -> str:
+    """The one-line per-model verdict of a batch run (stderr, so --json stays clean)."""
+    slug = config.slug(model_id(args.engine, model_path))
+    speed = res.get("speed", {}).get("speed_ms", 0)
+    gen_tps = res.get("speed", {}).get("gen_tps", 0)
+    tools = res.get("tools", {}).get("score", 0)
+    code = res.get("code", {}).get("score", 0)
+    code_excl = res.get("code", {}).get("excluded", 0)
+    agent = res.get("agent", {}).get("score", 0)
+    code_lbl = f"{code:.2f}" + (f" ({code_excl} excluded)" if code_excl else "")
+    return (f"✓ {slug}: speed={speed}ms ({gen_tps} t/s) "
+            f"tools={tools:.2f} code={code_lbl} agent={agent:.2f}")
+
+
+def _run_one(model_path, args, dims, lang_filter, level, port) -> None:
+    """One model of the batch: bench it, save the row, print its verdict.
+
+    The except is the safety net of the batch: it isolates one model's failure so it
+    does not take down the whole run."""
+    try:
+        res = _bench_one(model_path, dims, lang_filter, port, quick=args.quick,
+                         engine=args.engine, level=level, thinking=args.thinking,
+                         runs=args.runs, context_mode=args.context,
+                         tools_max_tokens=args.tools_max_tokens,
+                         agent_max_tokens=args.agent_max_tokens)
+        if res.get("serve_failed"):
+            print(f"✗ {model_path}: failed to load", file=sys.stderr, flush=True)
+            return
+        R.save_result(res)
+        print(_summary_line(res, model_path, args), file=sys.stderr, flush=True)
+    except Exception as e:  # noqa: BLE001 — see docstring
+        print(f"✗ {model_path}: {e}", file=sys.stderr, flush=True)
+
+
 def main(argv=None):
     args = _parse_args(argv)
     weights = parse_weights(args.weights)
     port = args.port or (config.STRATA_PORT if args.engine == "strata" else config.PORT)
-    # Granularity: --verbose adds Table 2 (per-language); --task adds the task
-    # detail (Table 3). They are independent and can be combined (--verbose +
-    # --task = Table 1 + Table 2 + Table 3).
-    level = "verbose" if args.verbose else ("info" if args.info else "default")
+    level = _granularity(args)
 
     if args.forget:
-        removed = R.forget(args.forget)
-        if removed:
-            print(f"removed {removed} model(s) from the pool", file=sys.stderr, flush=True)
-        else:
-            print(f"no model matching '{args.forget}' found",
-                  file=sys.stderr, flush=True)
+        _forget(args.forget)
         return
     if args.compare:
         _write_compare(args.compare)
@@ -538,29 +584,7 @@ def main(argv=None):
         print("no model to run (check --models)", file=sys.stderr, flush=True)
         return
     for mp in models:
-        try:
-            res = _bench_one(mp, [], dims, lang_filter, port, quick=args.quick,
-                             engine=args.engine, level=level, thinking=args.thinking,
-                             runs=args.runs, context_mode=args.context,
-                             tools_max_tokens=args.tools_max_tokens,
-                             agent_max_tokens=args.agent_max_tokens)
-            if res.get("serve_failed"):
-                print(f"✗ {mp}: failed to load", file=sys.stderr, flush=True); continue
-            R.save_result(res)
-            slug = config.slug(model_id(args.engine, mp))
-            speed = res.get("speed", {}).get("speed_ms", 0)
-            gen_tps = res.get("speed", {}).get("gen_tps", 0)
-            tools = res.get("tools", {}).get("score", 0)
-            code = res.get("code", {}).get("score", 0)
-            code_excl = res.get("code", {}).get("excluded", 0)
-            agent = res.get("agent", {}).get("score", 0)
-            code_lbl = f"{code:.2f}" + (f" ({code_excl} excluded)" if code_excl else "")
-            print(f"✓ {slug}: speed={speed}ms ({gen_tps} t/s) "
-                  f"tools={tools:.2f} code={code_lbl} agent={agent:.2f}",
-                  file=sys.stderr, flush=True)
-        except Exception as e:
-            # Safety net of the batch: isolates one model's failure so it does not take down the whole run.
-            print(f"✗ {mp}: {e}", file=sys.stderr, flush=True)
+        _run_one(mp, args, dims, lang_filter, level, port)
     pool = R.load_pool()
     if args.json:
         print(json.dumps(pool, indent=2, ensure_ascii=False))

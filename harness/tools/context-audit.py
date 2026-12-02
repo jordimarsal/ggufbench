@@ -104,8 +104,83 @@ _SCALAR = {0: ("<b", 1), 1: ("<B", 1), 2: ("<h", 2), 3: ("<H", 2), 4: ("<I", 4),
 # Arrays are consumed but only kept when the audit needs them (per-layer GQA / SWA).
 _KEEP_ARRAYS = ("head_count_kv", "sliding_window_pattern", "full_attention_interval")
 
+# gguf value types of the two kinds that are not in _SCALAR.
+_VT_STRING = 8
+_VT_ARRAY = 9
+
+# The metadata key that names the architecture: every per-arch key is derived from it.
+_ARCH_KEY = "general.architecture"
+
 
 # --- GGUF header reader (metadata + tensor dims/types; never the tensor data) ---------
+
+class _HeaderReader:
+    """Cursor over an open GGUF file: typed reads that raise EOFError on truncation."""
+
+    def __init__(self, fh) -> None:
+        self._fh = fh
+
+    def raw(self, n: int) -> bytes:
+        b = self._fh.read(n)
+        if len(b) != n:
+            raise EOFError
+        return b
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.raw(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.raw(8))[0]
+
+    def rstr(self) -> str:
+        return self.raw(self.u64()).decode("utf-8", "replace")
+
+
+def _read_value(reader: _HeaderReader, key: str, vt: int, meta: dict) -> None:
+    """Store one metadata value; arrays are read and kept only when the audit uses them."""
+    if vt == _VT_STRING:
+        meta[key] = reader.rstr()
+    elif vt == _VT_ARRAY:
+        et, n = reader.u32(), reader.u64()
+        if et == _VT_STRING:
+            for _ in range(n):
+                reader.rstr()
+        elif et in _SCALAR:
+            fmt, size = _SCALAR[et]
+            vals = list(struct.unpack("<" + str(n) + fmt[1:], reader.raw(size * n)))
+            if any(k in key for k in _KEEP_ARRAYS):
+                meta[key] = vals
+        else:
+            raise ValueError("array etype %d" % et)
+    elif vt in _SCALAR:
+        fmt, size = _SCALAR[vt]
+        meta[key] = struct.unpack(fmt, reader.raw(size))[0]
+    else:
+        raise ValueError("vtype %d" % vt)
+
+
+def _read_meta(reader: _HeaderReader, meta: dict) -> None:
+    """All metadata kv pairs, in file order."""
+    for _ in range(reader.u64()):
+        key = reader.rstr()
+        _read_value(reader, key, reader.u32(), meta)
+
+
+def _read_tensor_info(reader: _HeaderReader, n_tensors: int, out: dict) -> None:
+    """Tensor-info section: only the names matter (vision / MTP detection)."""
+    for _ in range(n_tensors):
+        name = reader.rstr()
+        for _ in range(reader.u32()):          # dims: consumed, never used here
+            reader.u64()
+        reader.u32()                           # ggml type
+        reader.u64()                           # data offset
+        low = name.lower()
+        if low.startswith("clip.") or "vision" in low:
+            out["has_vision"] = True
+        if "nextn" in low or "ffn_mtp" in low:
+            out["has_mtp"] = True
+        out["n_tensors"] += 1
+
 
 def read_gguf_header(path: Path) -> dict:
     """magic / version / kv-pairs + scalar metadata + the tensor-info section.
@@ -116,95 +191,54 @@ def read_gguf_header(path: Path) -> dict:
     out = {"arch": "", "meta": meta, "n_tensors": 0, "has_vision": False,
            "has_mtp": False}
     with open(path, "rb") as f:
-        def rd(n):
-            b = f.read(n)
-            if len(b) != n:
-                raise EOFError
-            return b
-
-        def u32():
-            return struct.unpack("<I", rd(4))[0]
-
-        def u64():
-            return struct.unpack("<Q", rd(8))[0]
-
-        def rstr():
-            return rd(u64()).decode("utf-8", "replace")
-
+        reader = _HeaderReader(f)
         try:
-            if rd(4) != b"GGUF":
+            if reader.raw(4) != b"GGUF":
                 raise ValueError("not a GGUF")
-            u32()                                  # version
-            n_tensors = u64()
-            for _ in range(u64()):
-                key = rstr()
-                vt = u32()
-                if vt == 8:                        # STRING
-                    meta[key] = rstr()
-                    if key == "general.architecture":
-                        out["arch"] = meta[key]
-                elif vt == 9:                      # ARRAY
-                    et, n = u32(), u64()
-                    if et == 8:
-                        for _ in range(n):
-                            rstr()
-                    elif et in _SCALAR:
-                        fmt, size = _SCALAR[et]
-                        vals = list(struct.unpack("<" + str(n) + fmt[1:], rd(size * n)))
-                        if any(k in key for k in _KEEP_ARRAYS):
-                            meta[key] = vals
-                    else:
-                        raise ValueError("array etype %d" % et)
-                elif vt in _SCALAR:                # scalars
-                    fmt, size = _SCALAR[vt]
-                    meta[key] = struct.unpack(fmt, rd(size))[0]
-                else:
-                    raise ValueError("vtype %d" % vt)
-            out["arch"] = meta.get("general.architecture", "") or ""
-            for _ in range(n_tensors):             # tensor info: name, dims, dtype, offset
-                name = rstr()
-                dims = [u64() for _ in range(u32())]
-                u32()
-                u64()
-                low = name.lower()
-                if low.startswith("clip.") or "vision" in low:
-                    out["has_vision"] = True
-                if "nextn" in low or "ffn_mtp" in low:
-                    out["has_mtp"] = True
-                out["n_tensors"] += 1
-                del dims
+            reader.u32()                       # version
+            n_tensors = reader.u64()
+            _read_meta(reader, meta)
+            out["arch"] = meta.get(_ARCH_KEY, "") or ""
+            _read_tensor_info(reader, n_tensors, out)
         except (EOFError, ValueError, struct.error):
             pass
     return out
 
 
+def _arch_value(meta: dict, arch: str, name: str):
+    """`<arch>.<name>`, then `llama.<name>`, then the bare `<name>` (the estimator's `g()`)."""
+    for key in (f"{arch}.{name}", f"llama.{name}", name):
+        if key in meta:
+            return meta[key]
+    return None
+
+
+def _as_int(value) -> int:
+    """A metadata number as int; a per-layer list resolves to its widest value."""
+    if isinstance(value, (list, tuple)):
+        return max(value) if value else 0
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
 def model_dims(meta: dict) -> dict:
     """Architecture dimensions the KV formula needs (the estimator's `g()` lookups)."""
-    arch = meta.get("general.architecture") or ""
+    arch = meta.get(_ARCH_KEY) or ""
 
     def g(name):
-        for key in (f"{arch}.{name}", f"llama.{name}", name):
-            if key in meta:
-                return meta[key]
-        return None
+        return _arch_value(meta, arch, name)
 
-    def as_int(v):
-        if isinstance(v, (list, tuple)):
-            return max(v) if v else 0             # per-layer value: the widest one wins
-        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
-
-    n_embd = as_int(g("embedding_length"))
-    n_head = as_int(g("attention.head_count"))
+    n_embd = _as_int(g("embedding_length"))
+    n_head = _as_int(g("attention.head_count"))
     head_dim = n_embd // n_head if n_head else 0
     return {
         "arch": arch,
-        "layers": as_int(g("block_count")),
+        "layers": _as_int(g("block_count")),
         "heads": n_head,
-        "kv_heads": as_int(g("attention.head_count_kv")) or n_head,
+        "kv_heads": _as_int(g("attention.head_count_kv")) or n_head,
         "head_dim": head_dim,
-        "k_len": as_int(g("attention.key_length")) or head_dim,
-        "v_len": as_int(g("attention.value_length")) or head_dim,
-        "arch_max_ctx": as_int(g("context_length")),
+        "k_len": _as_int(g("attention.key_length")) or head_dim,
+        "v_len": _as_int(g("attention.value_length")) or head_dim,
+        "arch_max_ctx": _as_int(g("context_length")),
     }
 
 
@@ -264,7 +298,10 @@ def parse_pinned_ctx(tokens: list[str]) -> int | None:
     while i < len(tokens):
         name, sep, inline = tokens[i].partition("=")
         if name in ("-c", "--ctx-size"):
-            value = inline if sep else (tokens[i + 1] if i + 1 < len(tokens) else "")
+            if sep:
+                value = inline
+            else:
+                value = tokens[i + 1] if i + 1 < len(tokens) else ""
             try:
                 pinned = int(value)
             except ValueError:

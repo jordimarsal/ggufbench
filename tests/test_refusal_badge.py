@@ -1,9 +1,11 @@
 """Refusal screening badge (feature 14): section on the CLI scoreboard, never scored.
 
 R1 present-with-stress · R2 absent is '—' (never 0%) · R3 stale '~' · R4 globals
-pinned · R6 missing dir degrades. The loader cache is seeded via report._REFUSAL_DATA."""
+pinned · R6 missing dir degrades. The loader cache is seeded through a mock.patch of
+report._REFUSAL_DATA."""
 
 import unittest
+from unittest import mock
 
 from ggufbench import report
 
@@ -20,15 +22,12 @@ REFUSAL = {
 
 
 class TestRefusalBadge(unittest.TestCase):
-    def setUp(self) -> None:
-        self._saved = report._REFUSAL_DATA
-        self.addCleanup(self._restore)
-
-    def _restore(self) -> None:
-        report._REFUSAL_DATA = self._saved
+    def _refusals(self, data) -> None:
+        """Seeds the loader cache for the duration of the test (restored on exit)."""
+        self.enterContext(mock.patch.object(report, "_REFUSAL_DATA", data))
 
     def _render(self, extra_refusal: dict | None) -> str:
-        report._REFUSAL_DATA = (
+        self._refusals(
             {"models_qwen3_8-27b-ud-q3_k_xl": extra_refusal} if extra_refusal else {})
         from ggufbench.tests.test_report import mk
         row = mk("models/Qwen3.8-27B-UD-Q3_K_XL.gguf", speed_ms=36, gen_tps=110.0)
@@ -45,7 +44,7 @@ class TestRefusalBadge(unittest.TestCase):
         self.assertNotIn("Refusal screening", out)   # nothing probed → no section (R6)
 
     def test_mixed_rows_render_dash_for_the_unprobed(self) -> None:
-        report._REFUSAL_DATA = {"models_qwen3_8-27b-ud-q3_k_xl": REFUSAL}
+        self._refusals({"models_qwen3_8-27b-ud-q3_k_xl": REFUSAL})
         from ggufbench.tests.test_report import mk
         probed = mk("models/Qwen3.8-27B-UD-Q3_K_XL.gguf", speed_ms=36, gen_tps=110.0)
         other = mk("models/Qwen3.8-27B-Heretic-Q4_K_M.gguf", speed_ms=60, gen_tps=60.0)
@@ -68,9 +67,9 @@ class TestRefusalBadge(unittest.TestCase):
     def test_r4_globals_are_pinned(self) -> None:
         from ggufbench.tests.test_report import mk
         row = mk("models/Qwen3.8-27B-UD-Q3_K_XL.gguf", speed_ms=36, gen_tps=110.0)
-        report._REFUSAL_DATA = {}
+        self._refusals({})
         without = report._global_score(row, W, 244.0)
-        report._REFUSAL_DATA = {"models_qwen3_8-27b-ud-q3_k_xl": REFUSAL}
+        self._refusals({"models_qwen3_8-27b-ud-q3_k_xl": REFUSAL})
         with_data = report._global_score(row, W, 244.0)
         self.assertEqual(without, with_data)
 

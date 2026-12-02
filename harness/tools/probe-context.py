@@ -50,6 +50,10 @@ if str(_ROOT_DIR) not in sys.path:
 
 from ggufbench import server  # noqa: E402
 
+# Markers a failed load leaves in its log: the first one is the "no" of a candidate.
+_LOAD_FAIL_MARKERS = ("out of memory", "failed to allocate", "not enough",
+                      "cuda error", "unknown argument", "error: ")
+
 
 def _argv_for(model: str, ctx: int, port: int, kv: str | None) -> list[str]:
     """The harness' own command line, with the profile's `-c` (or the baseline's) replaced."""
@@ -117,6 +121,42 @@ def _vram_total() -> list[int]:
         return []
 
 
+def _wait_for_load(proc, port: int, log: Path, timeout: int) -> bool:
+    """True when /health answers within the budget; False when the load gave up."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:                 # it gave up on its own
+            return False
+        if _health_ok(port):
+            return True
+        txt = open(log, errors="ignore").read().lower()
+        if any(s in txt for s in _LOAD_FAIL_MARKERS):
+            return False
+        time.sleep(3)
+    return False
+
+
+def _status(ok: bool, used: list[int], margin_mib: int) -> str:
+    """'ok' loaded with the margin to spare, 'tight' inside it, 'fail' otherwise."""
+    if not ok:
+        return "fail"
+    free = [t - u for t, u in zip(_vram_total(), used)] if used else []
+    return "tight" if (margin_mib and free and min(free) < margin_mib) else "ok"
+
+
+def _stop(proc, port: int) -> None:
+    """Terminate the probe server and block until its port actually goes quiet."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if not _wait_port_free(port):
+        print(f"  ! the server on port {port} did not go quiet — results from here are suspect",
+              file=sys.stderr, flush=True)
+    time.sleep(2)
+
+
 def probe(model: str, ctx: int, port: int, kv: str | None, log_dir: Path,
           timeout: int, margin_mib: int = 0) -> tuple[str, list[int], Path]:
     """Status of loading this context: 'ok', 'tight' or 'fail'; plus VRAM and the log path.
@@ -132,33 +172,58 @@ def probe(model: str, ctx: int, port: int, kv: str | None, log_dir: Path,
         proc = subprocess.Popen(_argv_for(model, ctx, port, kv), stdout=fh,
                                 stderr=subprocess.STDOUT, start_new_session=True,
                                 cwd=str(_ROOT_DIR))
-    t0, ok = time.time(), False
-    while time.time() - t0 < timeout:
-        if proc.poll() is not None:                 # it gave up on its own
-            break
-        if _health_ok(port):
-            ok = True
-            break
-        txt = open(log, errors="ignore").read().lower()
-        if any(s in txt for s in ("out of memory", "failed to allocate", "not enough",
-                                  "cuda error", "unknown argument", "error: ")):
-            break
-        time.sleep(3)
+        ok = _wait_for_load(proc, port, log, timeout)
     used = _vram() if ok else []
-    status = "fail"
-    if ok:
-        free = [t - u for t, u in zip(_vram_total(), used)] if used else []
-        status = "tight" if (margin_mib and free and min(free) < margin_mib) else "ok"
-    proc.terminate()
-    try:
-        proc.wait(timeout=40)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    if not _wait_port_free(port):
-        print(f"  ! the server on port {port} did not go quiet — results from here are suspect",
-              file=sys.stderr, flush=True)
-    time.sleep(2)
+    status = _status(ok, used, margin_mib)
+    _stop(proc, port)
     return status, used, log
+
+
+def _resolve_models(specs: str) -> list[str]:
+    """Comma-separated paths and/or globs → the model files that matched, in order."""
+    models: list[str] = []
+    for spec in specs.split(","):
+        spec = spec.strip()
+        if not spec:
+            continue
+        hits = sorted(glob.glob(spec)) if any(c in spec for c in "*?[") else [spec]
+        models += [str(Path(h)) for h in hits]
+    return models
+
+
+def _max_ctx(model: str, args, show) -> int | None:
+    """Bisection between --floor and --ceiling on the 8k grid: biggest context that loads."""
+    def attempt(ctx: int) -> bool:
+        status, used, _ = probe(model, ctx, args.port, args.kv, Path(args.log_dir),
+                                args.timeout, args.margin_mib)
+        show(ctx, status, used)
+        return status == "ok"
+
+    if attempt(args.ceiling):
+        return args.ceiling
+    lo, hi, best = args.floor, args.ceiling, None
+    while hi - lo > 8192:
+        mid = (((lo + hi) // 2) // 1024) * 1024
+        if mid <= lo or mid >= hi:
+            break
+        if attempt(mid):
+            lo, best = mid, mid
+        else:
+            hi = mid
+    if best is not None:
+        return best
+    # 2026-10-16: with a window no wider than the 8k grid the loop above never runs
+    # (`hi - lo > 8192` is false) and the tool answered "none" — true of the grid,
+    # misleading about the model, since the declared floor may load fine. Verify it
+    # once, so "none" comes to mean "not even the floor loads".
+    return args.floor if attempt(args.floor) else None
+
+
+def _print_rows(rows: dict) -> None:
+    """Final table: one line per model, top-down in the order they were probed."""
+    print("\n" + "=" * 60)
+    for name, r in rows.items():
+        print(f"{name:52s} {str(r['max_ctx'] or '?'):>9}")
 
 
 def main(argv=None) -> int:
@@ -177,13 +242,7 @@ def main(argv=None) -> int:
     ap.add_argument("--json", default=None, help="write the table as JSON here")
     args = ap.parse_args(argv)
 
-    models: list[str] = []
-    for spec in args.models.split(","):
-        spec = spec.strip()
-        if not spec:
-            continue
-        hits = sorted(glob.glob(spec)) if any(c in spec for c in "*?[") else [spec]
-        models += [str(Path(h)) for h in hits]
+    models = _resolve_models(args.models)
     if not models:
         print("no model files matched", file=sys.stderr)
         return 1
@@ -198,41 +257,11 @@ def main(argv=None) -> int:
     for model in models:
         t0 = time.time()
         print(f"\n=== {Path(model).stem}", flush=True)
-        status, used, _ = probe(model, args.ceiling, args.port, args.kv, Path(args.log_dir),
-                                args.timeout, args.margin_mib)
-        show(args.ceiling, status, used)
-        lo, best = args.floor, None
-        hi = args.ceiling
-        if status == "ok":
-            best = args.ceiling
-        else:
-            while hi - lo > 8192:
-                mid = (((lo + hi) // 2) // 1024) * 1024
-                if mid <= lo or mid >= hi:
-                    break
-                status, used, _ = probe(model, mid, args.port, args.kv, Path(args.log_dir),
-                                        args.timeout, args.margin_mib)
-                show(mid, status, used)
-                if status == "ok":
-                    lo, best = mid, mid
-                else:
-                    hi = mid
-            if best is None:
-                # 2026-10-16: with a window no wider than the 8k grid the loop above never runs
-                # (`hi - lo > 8192` is false) and the tool answered "none" — true of the grid,
-                # misleading about the model, since the declared floor may load fine. Verify it
-                # once, so "none" comes to mean "not even the floor loads".
-                status, used, _ = probe(model, args.floor, args.port, args.kv, Path(args.log_dir),
-                                        args.timeout, args.margin_mib)
-                show(args.floor, status, used)
-                if status == "ok":
-                    best = args.floor
+        best = _max_ctx(model, args, show)
         rows[Path(model).stem] = {"max_ctx": best, "seconds": round(time.time() - t0, 1)}
         print(f"  → max measured: {best if best else 'none'}  ({time.time() - t0:.0f}s)", flush=True)
 
-    print("\n" + "=" * 60)
-    for name, r in rows.items():
-        print(f"{name:52s} {str(r['max_ctx'] or '?'):>9}")
+    _print_rows(rows)
     if args.json:
         Path(args.json).write_text(json.dumps(rows, indent=1))
         print(f"\nWrote {args.json}")

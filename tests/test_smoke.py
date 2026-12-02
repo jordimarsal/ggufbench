@@ -104,20 +104,28 @@ class SmokeTest(unittest.TestCase):
     def test_server_build_version(self):
         if not self.has_models:
             self.skipTest("No models found in MODELS_DIR")
+        # The subprocess (and its skip) stays in the helper: an assertion inside a
+        # try/except that catches everything would turn a failure into a skip.
+        version_line = self._server_version_line()
+        self.assertIsNotNone(version_line, "No version line found")
 
+    def _server_version_line(self):
+        """The `version:` line of llama-server's --version, or None; skips on failure.
+
+        Both streams are read: llama-server writes the version to stderr (the same
+        detail run._server_build handles). Reading stdout alone is why the assert used
+        to fail and, caught by the old try/except, silently degrade to a skip."""
+        import subprocess
         from ggufbench import config
         try:
-            import subprocess
             out = subprocess.run([str(config.SERVER_BIN), "--version"],
-                                capture_output=True, text=True, timeout=10)
-            version_line = None
-            for line in out.stdout.splitlines():
-                if line.startswith("version:"):
-                    version_line = line
-                    break
-            self.assertIsNotNone(version_line, "No version line found")
+                                 capture_output=True, text=True, timeout=10)
         except Exception as e:
             self.skipTest(f"Failed to get version: {e}")
+        for line in (out.stdout + out.stderr).splitlines():
+            if line.startswith("version:"):
+                return line
+        return None
 
 
 if __name__ == "__main__":

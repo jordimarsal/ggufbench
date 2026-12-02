@@ -76,7 +76,7 @@ def extract_tool_call(resp: dict[str, Any]) -> dict[str, Any] | None:
     args = fn.get("arguments")
     try:
         args_parsed = json.loads(args) if isinstance(args, str) else args
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:                 # JSONDecodeError is a ValueError
         args_parsed = None
     return {"name": fn.get("name"), "arguments": args_parsed}
 

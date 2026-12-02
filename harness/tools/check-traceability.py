@@ -20,6 +20,7 @@ Exit codes: 0 covered, 1 gaps, 2 usage error.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sys
@@ -83,10 +84,16 @@ def collect_tables(
     return merged, statuses
 
 
+def _is_named_node(node: ast.AST, identifier: str) -> bool:
+    """A python function, async function or class literally named `identifier`."""
+    return (
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node.name == identifier
+    )
+
+
 def _node_id_exists(root: Path, identifier: str) -> bool:
     """Exact node id `path/to/test_file.py::test_name` — verify both halves."""
-    import ast
-
     rel, _, name = identifier.rpartition("::")
     tf = root / rel
     if not tf.is_file():
@@ -95,44 +102,39 @@ def _node_id_exists(root: Path, identifier: str) -> bool:
         tree = ast.parse(tf.read_text(encoding="utf-8", errors="replace"))
     except SyntaxError:
         return False
-    return any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        and node.name == name
-        for node in ast.walk(tree)
-    )
+    return any(_is_named_node(node, name) for node in ast.walk(tree))
 
 
-def _search_tests_dir(root: Path, identifier: str) -> bool:
-    """File-name stem, python function/class, or JS test title matching `identifier`."""
-    import ast
-
-    tests_dir = root / "tests"
-    if not tests_dir.is_dir():
+def _py_test_matches(tf: Path, identifier: str) -> bool:
+    """File-name stem or python function/class matching `identifier` in this file."""
+    if tf.stem == identifier:
+        return True
+    try:
+        tree = ast.parse(tf.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
         return False
-    for tf in tests_dir.rglob("*.py"):
-        if tf.stem == identifier:
-            return True
-        try:
-            tree = ast.parse(tf.read_text(encoding="utf-8", errors="replace"))
-        except SyntaxError:
-            continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                and node.name == identifier
-            ):
-                return True
-    # JS test stacks (node:test): match the identifier inside a test()/it() title.
+    return any(_is_named_node(node, identifier) for node in ast.walk(tree))
+
+
+def _js_test_matches(tf: Path, identifier: str) -> bool:
+    """JS test stacks (node:test): match the identifier inside a test()/it() title."""
     pat = re.compile(
         rf"(?:^|[^A-Za-z0-9_])(?:test|it)\s*\(\s*['\"`][^'\"`]*{re.escape(identifier)}"
     )
-    for tf in tests_dir.rglob("*.js"):
-        try:
-            if pat.search(tf.read_text(encoding="utf-8", errors="replace")):
-                return True
-        except OSError:
-            continue
-    return False
+    try:
+        return bool(pat.search(tf.read_text(encoding="utf-8", errors="replace")))
+    except OSError:
+        return False
+
+
+def _search_tests_dir(root: Path, identifier: str) -> bool:
+    """Python file/definition or JS test title matching `identifier` under tests/."""
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return False
+    if any(_py_test_matches(tf, identifier) for tf in tests_dir.rglob("*.py")):
+        return True
+    return any(_js_test_matches(tf, identifier) for tf in tests_dir.rglob("*.js"))
 
 
 def test_identifier_exists(root: Path, identifier: str) -> bool:
@@ -201,27 +203,31 @@ def _take_value(flag: str, remaining: list[str]) -> str | None:
     return value
 
 
+def _options(argv: list[str]) -> tuple[bool, bool, str | None, Path]:
+    """Validated CLI options; raises UsageError on an unknown flag or a missing selector."""
+    remaining = list(argv)
+    feature = _take_value("--feature", remaining)
+    root_arg = _take_value("--root", remaining)
+    unknown = [a for a in remaining if a.startswith("-") and a not in KNOWN_FLAGS]
+    if unknown:
+        raise UsageError(f"unknown argument: {unknown[0]}")
+    positional = [a for a in remaining if not a.startswith("-")]
+    root = Path(root_arg or (positional[-1] if positional else Path.cwd()))
+    all_features = "--all" in argv
+    if not all_features and feature is None:
+        raise UsageError(
+            "usage: check-traceability.py --all | --feature NAME [--json] [root]"
+        )
+    return "--json" in argv, all_features, feature, root
+
+
 def parse_args(argv: list[str]) -> "tuple[bool, bool, str | None, Path] | int":
     """Parse CLI flags; return (as_json, all_features, feature, root) or exit code 2."""
     try:
-        as_json = "--json" in argv
-        all_features = "--all" in argv
-        remaining = list(argv)
-        feature = _take_value("--feature", remaining)
-        root_arg = _take_value("--root", remaining)
-        unknown = [a for a in remaining if a.startswith("-") and a not in KNOWN_FLAGS]
-        if unknown:
-            raise UsageError(f"unknown argument: {unknown[0]}")
-        positional = [a for a in remaining if not a.startswith("-")]
-        root = Path(root_arg or (positional[-1] if positional else Path.cwd()))
-        if not all_features and feature is None:
-            raise UsageError(
-                "usage: check-traceability.py --all | --feature NAME [--json] [root]"
-            )
+        return _options(argv)
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    return as_json, all_features, feature, root
 
 
 def _done_features(root: Path) -> set[str]:
@@ -251,31 +257,59 @@ def _selected_features(root: Path, all_features: bool, feature: str | None) -> l
     return [n for n in names if n in done]
 
 
+def _root_error(root: Path) -> int | None:
+    """None when the root is usable; otherwise the exit code (the message is printed)."""
+    if root.is_dir():
+        return None
+    print(
+        f"error: root is not a directory: {root}\n"
+        "       (a bare path like harness/feature_list.json is NOT a root; "
+        "use --feature NAME or --all from the repo root)",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _names_to_check(root: Path, all_features: bool,
+                    feature: str | None) -> list[str] | None:
+    """Feature names to verify; None when there is nothing to verify (message printed)."""
+    if all_features:
+        names = _selected_features(root, all_features, feature)
+        if names:
+            return names
+        print("error: no `done` features with a spec directory found", file=sys.stderr)
+        return None
+    if (root / "harness" / "specs" / feature / "requirements.md").is_file():
+        return [feature]
+    print(f"error: unknown feature (no requirements.md): {feature}", file=sys.stderr)
+    return None
+
+
+def _verdict(results: list[dict]) -> str:
+    """PASS only when no feature has a gap."""
+    return "PASS" if all(r["gaps"] == [] for r in results) else "FAIL"
+
+
+def _print_results(results: list[dict], verdict: str) -> None:
+    """Human-readable report: per-feature coverage, then the gaps."""
+    for r in results:
+        print(f"## {r['name']}: {r['covered']}/{r['requirements']} requirements covered")
+        for g in r["gaps"]:
+            print(f"  [GAP] {g['requirement']}: {g['reason']}")
+    print(f"VERDICT: {verdict}")
+
+
 def main(argv: list[str]) -> int:
     parsed = parse_args(argv)
     if isinstance(parsed, int):
         return parsed
     as_json, all_features, feature, root = parsed
-
-    specs_dir = root / "harness" / "specs"
-    if not root.is_dir():
-        print(
-            f"error: root is not a directory: {root}\n"
-            "       (a bare path like harness/feature_list.json is NOT a root; "
-            "use --feature NAME or --all from the repo root)",
-            file=sys.stderr,
-        )
+    bad_root = _root_error(root)
+    if bad_root is not None:
+        return bad_root
+    names = _names_to_check(root, all_features, feature)
+    if names is None:
         return 2
-    if all_features:
-        names = _selected_features(root, all_features, feature)
-        if not names:
-            print("error: no `done` features with a spec directory found", file=sys.stderr)
-            return 2
-    else:
-        names = [feature]
-        if not (specs_dir / feature / "requirements.md").is_file():
-            print(f"error: unknown feature (no requirements.md): {feature}", file=sys.stderr)
-            return 2
 
     results = [check_feature(root, n) for n in names]
     empty = [r["name"] for r in results if r["requirements"] == 0]
@@ -285,7 +319,7 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    verdict = "PASS" if all(r["gaps"] == [] for r in results) else "FAIL"
+    verdict = _verdict(results)
 
     if as_json:
         print(
@@ -299,11 +333,7 @@ def main(argv: list[str]) -> int:
             )
         )
     else:
-        for r in results:
-            print(f"## {r['name']}: {r['covered']}/{r['requirements']} requirements covered")
-            for g in r["gaps"]:
-                print(f"  [GAP] {g['requirement']}: {g['reason']}")
-        print(f"VERDICT: {verdict}")
+        _print_results(results, verdict)
     return 0 if verdict == "PASS" else 1
 
 

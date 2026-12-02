@@ -39,7 +39,7 @@ class TestModelConfigTxt(unittest.TestCase):
             self.assertEqual(config.load_model_config_args(Path(d) / "m.gguf"),
                              ["-md", "/ruta/draft.gguf", "--mmproj", "/ruta/mm.gguf"])
         # no .txt next to the gguf: no extra flags
-        self.assertEqual(server.describe_config("/p/sense_txt.gguf"), None)
+        self.assertIsNone(server.describe_config("/p/sense_txt.gguf"))
     def test_txt_overrides_context(self):
         a = self._args_with_txt("-c 32000\n")
         self.assertEqual(a[a.index("-c") + 1], "32000")

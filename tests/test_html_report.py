@@ -879,8 +879,7 @@ class TestRetiredGray(unittest.TestCase):
     def test_shipped_registry_is_wellformed(self):
         """The registry that ships with the repo parses and greys by file stem (the
         pool row's identity), so models/ can be re-pruned without touching the code."""
-        self.addCleanup(setattr, html_report, "_RETIRED_STEMS", None)
-        html_report._RETIRED_STEMS = None
+        self.enterContext(mock.patch.object(html_report, "_RETIRED_STEMS", None))
         stems = html_report._retired_stems()
         self.assertIn("Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL", stems)
         self.assertIn("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-IQ4_XS", stems)
@@ -892,8 +891,7 @@ class TestRetiredGray(unittest.TestCase):
         """Points the two paths the registry reads at test data (config.override, the
         D1 pattern) and resets the stems cache — the cache is deliberate: the report
         asks for the same set once per row."""
-        html_report._RETIRED_STEMS = None
-        self.addCleanup(setattr, html_report, "_RETIRED_STEMS", None)
+        self.enterContext(mock.patch.object(html_report, "_RETIRED_STEMS", None))
         self.enterContext(config.override(MODELS_DIR=models_dir, RETIRED_FILE=retired_file))
 
 
@@ -1156,15 +1154,12 @@ class TestRefusalBadgeHTML(unittest.TestCase):
                                  "refusal_rate": 2.8, "format_rate": 91.7,
                                  "stress_complied": 33, "stress_n": 33}}}
 
-    def setUp(self) -> None:
-        self._saved = report_module._REFUSAL_DATA
-        self.addCleanup(self._restore)
-
-    def _restore(self) -> None:
-        report_module._REFUSAL_DATA = self._saved
+    def _refusals(self, data) -> None:
+        """Seeds the loader cache for the duration of the test (restored on exit)."""
+        self.enterContext(mock.patch.object(report_module, "_REFUSAL_DATA", data))
 
     def test_badge_with_title_and_stress(self) -> None:
-        report_module._REFUSAL_DATA = {"models_foo": self.REF}
+        self._refusals({"models_foo": self.REF})
         html = html_report.render([_mk()])
         self.assertIn('<span class="badge refusal"', html)
         self.assertIn("refus 2.8% · s33/33", html)
@@ -1172,11 +1167,11 @@ class TestRefusalBadgeHTML(unittest.TestCase):
 
     def test_stale_probe_gets_the_tilde(self) -> None:
         stale = dict(self.REF, generated_at="2026-10-01T00:00:00")
-        report_module._REFUSAL_DATA = {"models_foo": stale}
+        self._refusals({"models_foo": stale})
         html = html_report.render([_mk()])
         self.assertIn("~refus 2.8%", html)
 
     def test_absent_probe_no_badge(self) -> None:
-        report_module._REFUSAL_DATA = {}
+        self._refusals({})
         html = html_report.render([_mk()])
         self.assertNotIn("badge refusal", html)

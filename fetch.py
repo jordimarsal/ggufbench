@@ -167,7 +167,8 @@ def propose_profile(model_path: Path, facts: dict, mmproj_path: Path | None) -> 
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv):
+    """CLI of the onboarding: repo, selection, destination and the two gates."""
     ap = argparse.ArgumentParser(
         prog="ggufbench.fetch",
         description="Onboarding: HF repo → verified GGUFs in models/ → header "
@@ -182,102 +183,159 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bench", action="store_true",
                     help="run the reference pass on every verified non-mmproj file")
     ap.add_argument("--json", default=None, help="write the per-file state table here")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def _plan(args) -> tuple[list[RepoFile], RepoFile | None, int | None]:
+    """Repo listing + glob selection: (selected files, mmproj companion, exit code).
+
+    The exit code is None when the download may proceed; the listing failures are a
+    clean message and EXIT_NO_MATCH when nothing matched the glob."""
     try:
         files, mmproj = list_repo(args.repo)
     except urllib.error.HTTPError as e:
         print(f"{args.repo}: listing failed ({e.code} {e.reason})", file=sys.stderr)
-        return 1
+        return [], None, 1
     except urllib.error.URLError as e:
         print(f"{args.repo}: listing failed ({type(e.reason).__name__})", file=sys.stderr)
-        return 1
-
+        return [], None, 1
     selected = [f for f in files if fnmatch.fnmatch(Path(f.name).name, args.include)]
     if not selected:
         print(f"no GGUF matches {args.include!r} in {args.repo}", file=sys.stderr)
-        return EXIT_NO_MATCH
+        return [], mmproj, EXIT_NO_MATCH
+    return selected, mmproj, None
 
-    dest_dir = Path(args.dest)
-    print(f"== {args.repo}: {len(selected)} file(s) → {dest_dir}")
+
+def _print_plan(repo: str, selected: list[RepoFile], dest_dir: Path) -> None:
+    """The download plan: one line per file with its size, quant and hash verdict."""
+    print(f"== {repo}: {len(selected)} file(s) → {dest_dir}")
     for f in selected:
         print(f"    {f.name}  {f.size / 1e9:.1f} GB  {f.quant_guess or '?'}  "
               f"{'(LFS sha256 ok)' if f.lfs_sha256 else '(NO LFS hash: unverified)'}")
-    if not args.yes:
-        if sys.stdin.isatty():
-            if input(f"download {len(selected)} file(s)? [y/N] ").strip().lower() \
-                    not in ("y", "yes"):
-                print("declined")
-                return EXIT_OK
-        else:
-            print("non-interactive: re-run with --yes", file=sys.stderr)
-            return 2
 
+
+def _confirm(n: int, yes: bool) -> int | None:
+    """The human gate: None when the download may proceed, otherwise the exit code."""
+    if yes:
+        return None
+    if not sys.stdin.isatty():
+        print("non-interactive: re-run with --yes", file=sys.stderr)
+        return 2
+    if input(f"download {n} file(s)? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("declined")
+        return EXIT_OK
+    return None
+
+
+_PORTRAIT_MARK = {"verified": "[ok]", "unverified": "[??]", "failed": "[!!]",
+                  "skipped": "[--]"}
+
+
+def _download_all(repo: str, selected: list[RepoFile],
+                  dest_dir: Path) -> tuple[dict[str, str], list[Outcome]]:
+    """Download+verify every selected file: (per-file state, outcomes)."""
     states: dict[str, str] = {}
     outcomes: list[Outcome] = []
     for f in selected:
-        out = download_verified(args.repo, f, dest_dir, resume=True)
+        out = download_verified(repo, f, dest_dir, resume=True)
         outcomes.append(out)
         states[Path(f.name).name] = out.verdict
-        mark = {"verified": "[ok]", "unverified": "[??]", "failed": "[!!]",
-                "skipped": "[--]"}[out.verdict]
-        print(f"  {mark} {Path(f.name).name}  {out.verdict}"
+        print(f"  {_PORTRAIT_MARK[out.verdict]} {Path(f.name).name}  {out.verdict}"
               + (f" — {out.note}" if out.note else ""), flush=True)
+    return states, outcomes
 
-    fact_sheets: dict[str, dict] = {}
+
+def _projector(dest_dir: Path, mmproj: RepoFile | None) -> Path | None:
+    """The mmproj companion a profile points at, once it is really on disk."""
+    if mmproj is None:
+        return None
+    path = dest_dir / Path(mmproj.name).name
+    return path if path.exists() else None
+
+
+def _draft_profiles(outcomes: list[Outcome], dest_dir: Path,
+                    mmproj: RepoFile | None, states: dict[str, str]) -> list[str]:
+    """Header fact-sheet + profile draft for every verified non-projector file.
+
+    Files that did not land (or whose header is unreadable) are recorded as such in
+    `states` — the state table is the contract, so nothing is silently skipped."""
     profiles: list[str] = []
     for out in outcomes:
+        name = Path(out.file.name).name
         if out.verdict not in ("verified", "unverified"):
-            states[Path(out.file.name).name] = out.verdict
+            states[name] = out.verdict
             continue
-        dest = dest_dir / Path(out.file.name).name
-        if Path(out.file.name).name.lower().startswith("mmproj"):
+        dest = dest_dir / name
+        if name.lower().startswith("mmproj"):
             continue                            # the projector gets no profile
         try:
             facts = gguf_header.read_header(dest)
         except ValueError as e:
-            states[Path(out.file.name).name] = f"header_failed ({e})"
+            states[name] = f"header_failed ({e})"
             continue
-        fact_sheets[Path(out.file.name).name] = facts
-        p = propose_profile(dest, facts,
-                            dest_dir / Path(mmproj.name).name
-                            if mmproj and (dest_dir / Path(mmproj.name).name).exists()
-                            else None)
+        p = propose_profile(dest, facts, _projector(dest_dir, mmproj))
         profiles.append(str(p))
-        print(f"  header {Path(out.file.name).name}: arch {facts['arch']} · "
+        print(f"  header {name}: arch {facts['arch']} · "
               f"blocs {facts['n_blocks']} · MTP {facts['mtp_tensors']} · "
               f"profile draft {p.name}")
+    return profiles
 
+
+def _bench(outcomes: list[Outcome], dest_dir: Path) -> int | None:
+    """--bench: the reference pass on every verified, non-projector file.
+
+    None when the pass ran (or there was nothing to run); otherwise the exit code that
+    stops the onboarding (a file that did not verify, or the GPU golden rule)."""
+    models = [str(dest_dir / Path(o.file.name).name) for o in outcomes
+              if o.verdict == "verified"
+              and not Path(o.file.name).name.lower().startswith("mmproj")]
+    if len(models) != len([o for o in outcomes if o.verdict == "verified"]):
+        print("  ! bench skipped: some files did not verify", file=sys.stderr)
+        return EXIT_NO_MATCH
+    if _strata_alive():
+        print("  ! the Strata engine is alive: the GPU golden rule forbids "
+              "starting llama.cpp now (stop it, then re-run)", file=sys.stderr)
+        return EXIT_GPU_BUSY
+    print(f"  → reference pass on {len(models)} model(s)…", flush=True)
+    rc = _run_main(["--models", ",".join(models), "--thinking", "off",
+                    "--runs", "1", "--context", "fixed"])
+    return rc or None
+
+
+def _write_state_json(path: str, repo: str, outcomes: list[Outcome],
+                      states: dict[str, str], profiles: list[str]) -> None:
+    """The per-file state table (R9): what landed, what verified, and what did not."""
+    Path(path).write_text(json.dumps(
+        {"repo": repo, "files": [
+            {"name": Path(o.file.name).name,
+             "state": states.get(Path(o.file.name).name, o.verdict),
+             "bytes": o.bytes_written,
+             "sha256": o.sha, "expected": o.expected, "note": o.note}
+            for o in outcomes],
+         "profiles": profiles},
+        indent=1, ensure_ascii=False))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    selected, mmproj, error = _plan(args)
+    if error is not None:
+        return error
+    dest_dir = Path(args.dest)
+    _print_plan(args.repo, selected, dest_dir)
+    declined = _confirm(len(selected), args.yes)
+    if declined is not None:
+        return declined
+    states, outcomes = _download_all(args.repo, selected, dest_dir)
+    profiles = _draft_profiles(outcomes, dest_dir, mmproj, states)
     if args.bench:
-        models = [str(dest_dir / Path(o.file.name).name) for o in outcomes
-                  if o.verdict == "verified"
-                  and not Path(o.file.name).name.lower().startswith("mmproj")]
-        if len(models) != len([o for o in outcomes if o.verdict == "verified"]):
-            print("  ! bench skipped: some files did not verify", file=sys.stderr)
-            return EXIT_NO_MATCH
-        if _strata_alive():
-            print("  ! the Strata engine is alive: the GPU golden rule forbids "
-                  "starting llama.cpp now (stop it, then re-run)", file=sys.stderr)
-            return EXIT_GPU_BUSY
-        print(f"  → reference pass on {len(models)} model(s)…", flush=True)
-        rc = _run_main(["--models", ",".join(models), "--thinking", "off",
-                        "--runs", "1", "--context", "fixed"])
-        if rc != 0:
-            return rc
-
+        stopped = _bench(outcomes, dest_dir)
+        if stopped is not None:
+            return stopped
     if args.json:
-        Path(args.json).write_text(json.dumps(
-            {"repo": args.repo, "files": [
-                {"name": Path(o.file.name).name,
-                 "state": states.get(Path(o.file.name).name, o.verdict),
-                 "bytes": o.bytes_written,
-                 "sha256": o.sha, "expected": o.expected, "note": o.note}
-                for o in outcomes],
-             "profiles": profiles},
-            indent=1, ensure_ascii=False))
-
+        _write_state_json(args.json, args.repo, outcomes, states, profiles)
     failed = [s for s in states.values() if s.startswith("failed") or "header_failed" in s]
-    print(f"\n== states: " + ", ".join(f"{k}={v}" for k, v in sorted(states.items())))
+    print("\n== states: " + ", ".join(f"{k}={v}" for k, v in sorted(states.items())))
     return EXIT_OK if not failed and states else EXIT_NO_MATCH
 
 

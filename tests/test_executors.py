@@ -128,31 +128,28 @@ class TestExtraFiles(unittest.TestCase):
 
 
 class TestSandbox(unittest.TestCase):
-    """Unit tests for sandbox availability logic — mocked, no kernel deps."""
+    """Unit tests for sandbox availability logic — mocked, no kernel deps.
 
-    def setUp(self):
-        # Reset the cache so each test gets a fresh probe result.
-        executors.SANDBOX_AVAILABLE = None
+    Every mutation of the cached `executors.SANDBOX_AVAILABLE` goes through
+    `mock.patch.object` (each test enters its own patch): the value is restored to
+    whatever the host had, so a leaked `None` can never silently defeat the fail-closed
+    gate for the tests that run later (the CI incident of 2026-10-16: three graders tests
+    hit the raise while others slipped through in degraded mode)."""
 
-    def tearDown(self):
-        # Restore the host's REAL answer, not None: a leaked None makes
-        # `SANDBOX_AVAILABLE is False` false in executors._run_in, silently
-        # defeating the fail-closed gate for every test that runs after this
-        # class (the CI incident of 2026-10-16: three graders tests hit the
-        # raise while others slipped through in degraded mode).
-        executors.SANDBOX_AVAILABLE = None
-        executors._probe_sandbox()
+    def _sandbox(self, value):
+        """Pin the cached probe answer for the duration of the test."""
+        return self.enterContext(mock.patch.object(executors, "SANDBOX_AVAILABLE", value))
 
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_unavailable_no_override_raises(self):
-        executors.SANDBOX_AVAILABLE = False
+        self._sandbox(False)
         with self.assertRaises(RuntimeError) as ctx:
             executors.run("python", PY_SOL, PY_TEST_PASS)
         self.assertIn("Network isolation unavailable", str(ctx.exception))
 
     @mock.patch.dict(os.environ, {"GGUFBENCH_ALLOW_NO_SANDBOX": "1"})
     def test_unavailable_with_override_runs_degraded(self):
-        executors.SANDBOX_AVAILABLE = False
+        self._sandbox(False)
         r = executors.run("python", PY_SOL, PY_TEST_PASS)
         self.assertTrue(r["passed"])
         self.assertEqual(r.get("sandbox"), "none")
@@ -162,18 +159,18 @@ class TestSandbox(unittest.TestCase):
         # sandbox part only and _safe_run's subprocess clock keeps guarding
         # (regression: FileNotFoundError crashed every degraded run there).
         with mock.patch.object(executors.shutil, "which", return_value=None):
-            executors.SANDBOX_AVAILABLE = False
+            self._sandbox(False)
             self.assertEqual(executors._sandbox_prefix(5), [])
-            executors.SANDBOX_AVAILABLE = True
+            self._sandbox(True)
             self.assertEqual(executors._sandbox_prefix(5), ["unshare", "-Urn"])
 
     def test_prefix_keeps_timeout_binary_when_present(self):
         # The normal Linux bench host: timeout stays first in the prefix.
         with mock.patch.object(executors.shutil, "which",
                                side_effect=lambda name: f"/usr/bin/{name}"):
-            executors.SANDBOX_AVAILABLE = False
+            self._sandbox(False)
             self.assertEqual(executors._sandbox_prefix(5), ["timeout", "5"])
-            executors.SANDBOX_AVAILABLE = True
+            self._sandbox(True)
             self.assertEqual(executors._sandbox_prefix(5),
                              ["timeout", "5", "unshare", "-Urn"])
 
@@ -182,7 +179,7 @@ class TestSandbox(unittest.TestCase):
     def test_available_returns_unshare(self, mock_run, mock_probe):
         # Mock subprocess.run so unshare -n doesn't actually fail on this host.
         mock_run.return_value = unittest.mock.MagicMock(returncode=0)
-        executors.SANDBOX_AVAILABLE = True
+        self._sandbox(True)
         r = executors.run("python", PY_SOL, PY_TEST_PASS)
         self.assertTrue(r["passed"])
         self.assertEqual(r.get("sandbox"), "unshare")

@@ -10,6 +10,9 @@ from . import config
 # Cached probe of whether `unshare -Urn` works on this host.
 SANDBOX_AVAILABLE: bool | None = None
 
+# Verdict text of a runner that hit the wall clock (shared by every language runner).
+TIMED_OUT = "timed out"
+
 
 def _probe_sandbox() -> bool:
     """Return True only when unprivileged user+network namespaces work (`unshare -Urn`):
@@ -107,8 +110,8 @@ def _run_in(tmp: str, lang: str, solution_code: str, test_code: str,
                 "or set GGUFBENCH_ALLOW_NO_SANDBOX=1 to opt into degraded mode."
             )
         print(
-            f"[ggufbench] WARNING: running without network isolation "
-            f"(unshare -Urn unavailable; sandbox='none')",
+            "[ggufbench] WARNING: running without network isolation "
+            "(unshare -Urn unavailable; sandbox='none')",
             file=sys.stderr,
         )
         return runners[lang](tmp, solution_code, test_code, timeout, started, "none")
@@ -120,7 +123,7 @@ def _python(tmp, solution_code, test_code, timeout, started, sandbox="unshare"):
     _write(tmp, {"solution.py": solution_code, "test_solution.py": test_code})
     p = _safe_run(_sandbox_prefix(timeout) + ["python3", "test_solution.py"], tmp, timeout + 5)
     if p is None:
-        return _result(False, "timed out", started, sandbox)
+        return _result(False, TIMED_OUT, started, sandbox)
     return _result(p.returncode == 0, (p.stdout + p.stderr).strip(), started, sandbox)
 
 
@@ -128,7 +131,7 @@ def _bash(tmp, solution_code, test_code, timeout, started, sandbox="unshare"):
     _write(tmp, {"solution.sh": solution_code, "test_solution.sh": test_code})
     p = _safe_run(_sandbox_prefix(timeout) + ["bash", "test_solution.sh"], tmp, timeout + 5)
     if p is None:
-        return _result(False, "timed out", started, sandbox)
+        return _result(False, TIMED_OUT, started, sandbox)
     return _result(p.returncode == 0, (p.stdout + p.stderr).strip(), started, sandbox)
 
 
@@ -144,7 +147,7 @@ def _java(tmp, solution_code, test_code, timeout, started, sandbox="unshare"):
         return _result(False, "compile error:\n" + comp.stderr, started, sandbox)
     run = _safe_run(pre + ["java", "Test"], tmp, timeout + 5)
     if run is None:
-        return _result(False, "timed out", started, sandbox)
+        return _result(False, TIMED_OUT, started, sandbox)
     return _result(run.returncode == 0, (run.stdout + run.stderr).strip(), started, sandbox)
 
 
@@ -152,5 +155,5 @@ def _typescript(tmp, solution_code, test_code, timeout, started, sandbox="unshar
     _write(tmp, {"solution.ts": solution_code, "test_solution.ts": test_code})
     p = _safe_run(_sandbox_prefix(timeout) + ["bun", "test_solution.ts"], tmp, timeout + 5)
     if p is None:
-        return _result(False, "timed out", started, sandbox)
+        return _result(False, TIMED_OUT, started, sandbox)
     return _result(p.returncode == 0, (p.stdout + p.stderr).strip(), started, sandbox)

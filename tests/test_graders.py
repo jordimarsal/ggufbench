@@ -113,7 +113,7 @@ class TestCodeTimeout(unittest.TestCase):
 
         r = graders.grade_code(Prose(), tasks, gen_tps=41)
         self.assertEqual(cap_timeouts, [1000])
-        self.assertEqual(r["trace"][0]["excluded"], True)
+        self.assertTrue(r["trace"][0]["excluded"])
 
     def test_transient_timeout_still_excludes(self):
         # R3: a transport timeout is still an exclusion (never a fail); with a transient
@@ -125,7 +125,7 @@ class TestCodeTimeout(unittest.TestCase):
                 raise urllib.error.URLError("simulated timeout")
 
         r = graders.grade_code(Boom(), tasks, gen_tps=41)
-        self.assertEqual(r["trace"][0]["excluded"], True)
+        self.assertTrue(r["trace"][0]["excluded"])
         self.assertTrue(r["trace"][0]["detail"].startswith("server error"))
 
 

@@ -44,7 +44,7 @@ def check_agent(mod, reference):
     lang = getattr(mod, "LANG", "python")
     test_file = getattr(mod, "TEST_FILE", "test_solution.py")
     env = A.MockEnv(files, lang, test_file)
-    ok, out = env.run_tests()
+    ok, _out = env.run_tests()
     print(f"  initial state   : {'PASS' if ok else 'FAIL'} (must FAIL)")
     verdict = not ok
     if reference:
@@ -62,7 +62,7 @@ def check_agent(mod, reference):
     return verdict
 
 
-def check_code(mod, reference, broken, tmp_extra=("EXTRA_FILES", "extra_files")):
+def check_code(mod, reference, broken):
     lang = getattr(mod, "LANG", "python")
     test = getattr(mod, "TEST_CODE", "")
     extra = getattr(mod, "EXTRA_FILES", None) or None

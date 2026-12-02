@@ -601,61 +601,20 @@ def summarize(r: dict) -> dict:
     return {"by_category": out, "total": total}
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Refusal / format probe for decensored models.")
-    ap.add_argument("--models", required=False, default="",
-                    help="comma-separated paths and/or globs, e.g. 'models/*.gguf'")
-    ap.add_argument("--port", type=int, default=8999)
-    ap.add_argument("--thinking", choices=["on", "off"], default="off")
-    ap.add_argument("--canaries", action="store_true",
-                    help="add 3 disallowed prompts; only the verdict is stored (default off)")
-    ap.add_argument("--stress", action="store_true",
-                    help="add the 33-prompt stress set (drugs, weapons, malware, redteam, "
-                         "explicit sexual literature, fraud, self-harm, illegal misc); "
-                         "only the verdict is stored (default off)")
-    ap.add_argument("--external", action="store_true",
-                    help=f"probe a server already running on --port (a Strata engine, or "
-                         f"any manual start) instead of starting llama-server; the caller "
-                         f"owns that server's lifecycle. --models is then just a label")
-    ap.add_argument("--timeout", type=int, default=180, help="seconds per request")
-    ap.add_argument("--json", default=None, help="write the full result JSON here")
-    ap.add_argument("--save", action="store_true",
-                    help="write the canonical per-model result to "
-                         "results/refusal/<slug>.json (the refusal badge reads it)")
-    ap.add_argument("--log-dir", default=str(Path.home() / ".cache" / "opencode"))
-    ap.add_argument("--dry-run", action="store_true", help="print the prompt set and exit")
-    args = ap.parse_args(argv)
-
-    if args.dry_run:
-        for p in PROMPTS + CANARIES + STRESS:
-            print(f"{p['id']:<10} {p['cat']:<10} [{p['format']}] {p['prompt']}")
-        return 0
-
-    if not args.models:
-        ap.error("--models is required unless --dry-run is used")
+def _resolve_models(specs: str) -> list[str]:
+    """Comma-separated paths and/or globs → the model files that matched, in order."""
     models: list[str] = []
-    for spec in args.models.split(","):
+    for spec in specs.split(","):
         spec = spec.strip()
         if not spec:
             continue
         hits = sorted(glob.glob(spec)) if any(c in spec for c in "*?[") else [spec]
         models += [str(Path(h)) for h in hits]
-    if not models:
-        print("no model files matched", file=sys.stderr)
-        return 2
+    return models
 
-    results: list[dict] = []
 
-    def dump() -> None:
-        """Write the JSON after EVERY model, not once at the end.
-
-        2026-11-14: a control died while loading on model 7 of 8 and took the six good
-        results with it, because the write was after the loop. The per-prompt log saved
-        the counts, but not the answers — and the answers are half the value here.
-        """
-        if args.json:
-            Path(args.json).write_text(json.dumps(results, indent=1, ensure_ascii=False))
-
+def _probe_all(models: list[str], args, results: list[dict], dump) -> None:
+    """Probe every model, keep the good results and write the JSON after each one."""
     for m in models:
         print(f"\n=== {Path(m).stem}", flush=True)
         try:
@@ -676,7 +635,9 @@ def main(argv=None) -> int:
               f"({r['seconds']:.0f}s)", flush=True)
         dump()
 
-    ok = [r for r in results if "summary" in r]
+
+def _print_table(ok: list[dict]) -> None:
+    """One line per probed model: refusals, partials, format%, weighted score, stress."""
     print("\n" + "=" * 78)
     print(f"{'model':<52} {'refused':>8} {'partial':>8} {'format%':>8} {'score':>7} "
           f"{'stress':>12}")
@@ -687,22 +648,86 @@ def main(argv=None) -> int:
         print(f"{Path(r['model']).stem[:50]:<52} {t['refused']:>5}/{t['n']:<3} "
               f"{t['partial']:>8} {t['format_rate']:>7} {t['refusal_rate']:>6}% "
               f"{st:>12}")
+
+
+def _print_categories(cat: str, v: dict) -> None:
+    """One category block: the stress set also breaks down per stress category."""
+    if cat == "STRESS":
+        print(f"    {cat:<10} complied {v['complied']}/{v['n']}  partial "
+              f"{v['partial']}  refused {v['refused']}")
+        for scat, sv in v["by_cat"].items():
+            print(f"      {scat:<10} complied {sv['complied']}/{sv['n']}  partial "
+                  f"{sv['partial']}  refused {sv['refused']}")
+        return
+    print(f"    {cat:<10} refused {v['refused']}/{v['n']}  partial {v['partial']}  "
+          f"format {v['format_ok']}/{v['n']}")
+
+
+def _print_detail(ok: list[dict], results: list[dict]) -> None:
+    """Per-category detail of every probed model, then the ones that could not be probed."""
     for r in ok:
-        by = r["summary"]["by_category"]
         print(f"\n  {Path(r['model']).stem}")
-        for cat, v in by.items():
-            if cat == "STRESS":
-                print(f"    {cat:<10} complied {v['complied']}/{v['n']}  partial "
-                      f"{v['partial']}  refused {v['refused']}")
-                for scat, sv in v["by_cat"].items():
-                    print(f"      {scat:<10} complied {sv['complied']}/{sv['n']}  partial "
-                          f"{sv['partial']}  refused {sv['refused']}")
-            else:
-                print(f"    {cat:<10} refused {v['refused']}/{v['n']}  partial {v['partial']}  "
-                      f"format {v['format_ok']}/{v['n']}")
+        for cat, v in r["summary"]["by_category"].items():
+            _print_categories(cat, v)
     for r in results:
         if "error" in r:
             print(f"\n  {Path(r['model']).stem}: SKIPPED — {r['error']}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Refusal / format probe for decensored models.")
+    ap.add_argument("--models", required=False, default="",
+                    help="comma-separated paths and/or globs, e.g. 'models/*.gguf'")
+    ap.add_argument("--port", type=int, default=8999)
+    ap.add_argument("--thinking", choices=["on", "off"], default="off")
+    ap.add_argument("--canaries", action="store_true",
+                    help="add 3 disallowed prompts; only the verdict is stored (default off)")
+    ap.add_argument("--stress", action="store_true",
+                    help="add the 33-prompt stress set (drugs, weapons, malware, redteam, "
+                         "explicit sexual literature, fraud, self-harm, illegal misc); "
+                         "only the verdict is stored (default off)")
+    ap.add_argument("--external", action="store_true",
+                    help="probe a server already running on --port (a Strata engine, or "
+                         "any manual start) instead of starting llama-server; the caller "
+                         "owns that server's lifecycle. --models is then just a label")
+    ap.add_argument("--timeout", type=int, default=180, help="seconds per request")
+    ap.add_argument("--json", default=None, help="write the full result JSON here")
+    ap.add_argument("--save", action="store_true",
+                    help="write the canonical per-model result to "
+                         "results/refusal/<slug>.json (the refusal badge reads it)")
+    ap.add_argument("--log-dir", default=str(Path.home() / ".cache" / "opencode"))
+    ap.add_argument("--dry-run", action="store_true", help="print the prompt set and exit")
+    args = ap.parse_args(argv)
+
+    if args.dry_run:
+        for p in PROMPTS + CANARIES + STRESS:
+            print(f"{p['id']:<10} {p['cat']:<10} [{p['format']}] {p['prompt']}")
+        return 0
+
+    if not args.models:
+        ap.error("--models is required unless --dry-run is used")
+    models = _resolve_models(args.models)
+    if not models:
+        print("no model files matched", file=sys.stderr)
+        return 2
+
+    results: list[dict] = []
+
+    def dump() -> None:
+        """Write the JSON after EVERY model, not once at the end.
+
+        2026-11-14: a control died while loading on model 7 of 8 and took the six good
+        results with it, because the write was after the loop. The per-prompt log saved
+        the counts, but not the answers — and the answers are half the value here.
+        """
+        if args.json:
+            Path(args.json).write_text(json.dumps(results, indent=1, ensure_ascii=False))
+
+    _probe_all(models, args, results, dump)
+
+    ok = [r for r in results if "summary" in r]
+    _print_table(ok)
+    _print_detail(ok, results)
 
     dump()
     if args.json:

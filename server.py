@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 import urllib.request
 import json
 from pathlib import Path
@@ -37,7 +36,10 @@ def _pinned_flag_value(raw_args, *names):
     for i, a in enumerate(raw_args):
         name, sep, val = a.partition("=")
         if name in names:
-            raw = val if sep else (raw_args[i + 1] if i + 1 < len(raw_args) else "")
+            if sep:
+                raw = val
+            else:
+                raw = raw_args[i + 1] if i + 1 < len(raw_args) else ""
             try:
                 return int(raw)
             except ValueError:
@@ -315,7 +317,7 @@ class ServerManager:
                 data = json.loads(r.read().decode("utf-8", "replace"))
             # key absent in old versions: do not block, let the chat probe try
             return data.get("loaded", True) is True
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        except (OSError, ValueError):        # URLError and TimeoutError are OSErrors
             return False
 
     def _chat_probe(self):
@@ -327,8 +329,7 @@ class ServerManager:
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 return '"choices"' in r.read().decode("utf-8", "replace")
-        except (urllib.error.URLError, TimeoutError, OSError):
-            # Server not listening or connecting yet; the caller retries.
+        except OSError:                       # not listening or connecting yet; the caller retries
             return False
 
     def stop(self):

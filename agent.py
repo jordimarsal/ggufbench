@@ -120,6 +120,25 @@ def _exec_tool(name, args, env):
     return f"error: unknown tool {name}"
 
 
+def _tool_args(raw):
+    """Tool-call arguments as a dict; malformed JSON degrades to no arguments."""
+    try:
+        return json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except json.JSONDecodeError:
+        return {}
+
+
+def _apply_tool_calls(tcs, env, history) -> int:
+    """Run every tool call of one assistant turn, appending each result to the history.
+    Returns the number of calls the model made."""
+    for tc in tcs:
+        fn = tc.get("function", tc)
+        args = _tool_args(fn.get("arguments", "{}"))
+        result = _exec_tool(fn.get("name"), args, env)
+        history.append({"role": "tool", "tool_call_id": tc.get("id", "x"), "content": result})
+    return len(tcs)
+
+
 def run_agent(client_mod, task, max_turns=8, max_tokens=None):
     env = MockEnv(task["initial_files"], task["lang"], task.get("test_file", "test_solution.py"))
     history = [{"role": "system", "content":
@@ -147,17 +166,7 @@ def run_agent(client_mod, task, max_turns=8, max_tokens=None):
             if not str(msg.get("content") or "").strip():
                 empty_replies += 1
             break
-        for tc in tcs:
-            fn = tc.get("function", tc)
-            name = fn.get("name")
-            raw = fn.get("arguments", "{}")
-            try:
-                args = json.loads(raw) if isinstance(raw, str) else (raw or {})
-            except json.JSONDecodeError:
-                args = {}
-            tool_calls += 1
-            result = _exec_tool(name, args, env)
-            history.append({"role": "tool", "tool_call_id": tc.get("id", "x"), "content": result})
+        tool_calls += _apply_tool_calls(tcs, env, history)
     ok, _ = env.run_tests()
     sent = [v for v in turn_in_tokens if v is not None]
     return {"success": ok, "turns": actual_turns, "tool_calls": tool_calls,

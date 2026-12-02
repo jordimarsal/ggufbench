@@ -177,6 +177,11 @@ def _order_rows(rows, sort):
     return sorted(rows, key=lambda r: -r["global"])
 
 
+# The one "retired" badge of the page (the retired pane and every row marker reuse it).
+_RETIRED_CLASS = ' class="retired"'
+_RETIRED_BADGE = ' <span class="badge">retired</span>'
+
+
 def _set_badge(r):
     """The test version as a badge: label + real task set ('v3·16/60/60'), in every row."""
     return f'<span class="badge set">{_esc(r["set"])}</span>'
@@ -195,6 +200,43 @@ def _rows_phrase(n):
     return f"{n} row" + ("" if n == 1 else "s")
 
 
+def _date_span(group) -> str:
+    """'first → last' of a block's measurement dates; one date alone prints itself,
+    a block with no dates prints '—'."""
+    dates = sorted({r["ts"] for r in group if r["ts"]})
+    if len(dates) > 1:
+        return f'{dates[0]} → {dates[-1]}'
+    return dates[0] if dates else "—"
+
+
+def _set_row(r) -> str:
+    """One row inside a task-set block: name, date, per-dimension scores, global."""
+    think = (f' <span class="badge">think:{_esc(r["thinking"])}</span>'
+             if r["thinking"] != "—" else "")
+    if r["retired"]:
+        think += _RETIRED_BADGE
+    return (f'    <div class="trow{" retired" if r["retired"] else ""}">'
+            f'<div class="name" title="{_esc(r["name"])}">{_esc(r["name"])}'
+            f'<small>{_esc(r["ts"])} · tools {r["sc"]["tools"]:.0%} · code {r["sc"]["code"]:.0%} · '
+            f'agent {r["sc"]["agent"]:.0%}</small></div>'
+            f'<div class="gval">{r["global"]:.2f}{think}{_set_badge(r)}</div></div>')
+
+
+def _set_block(sig, group, anchors) -> str:
+    """One task-set block: its rows ordered by global inside the block."""
+    group = sorted(group, key=lambda r: -r["global"])
+    labels = sorted({r["set"].split("·")[0] for r in group})
+    anchor = f' id="set-{_esc(sig.replace("/", "-"))}"' if anchors else ""
+    out = [f'  <div class="setblock"{anchor}>'
+           + f'<h3>{_esc(sig)} tasks '
+           f'<span class="setmeta">· label {" / ".join(_esc(l) for l in labels)} · '
+           f'{len(group)} row{"s" if len(group) != 1 else ""} · '
+           f'measured {_esc(_date_span(group))}</span></h3>']
+    out += [_set_row(r) for r in group]
+    out.append("  </div>")
+    return "\n".join(out)
+
+
 def _by_set_section(rows, *, anchors=True):
     """Static 'by task set' view (MILLORA §C9): one block per task set, its rows ordered by
     global inside the block, so a reader can pick a set and compare only inside it. It is
@@ -211,27 +253,7 @@ def _by_set_section(rows, *, anchors=True):
            'measured with different task counts (the <code>SET</code> badge). '
            'See <code>docs/MILLORA.md §C9</code>.</p>']
     for sig, group in sorted(groups.items(), key=lambda kv: (-R._set_size(kv[0]), kv[0])):
-        group = sorted(group, key=lambda r: -r["global"])
-        dates = sorted({r["ts"] for r in group if r["ts"]})
-        span = f'{dates[0]} → {dates[-1]}' if len(dates) > 1 else (dates[0] if dates else "—")
-        labels = sorted({r["set"].split("·")[0] for r in group})
-        anchor = f' id="set-{_esc(sig.replace("/", "-"))}"' if anchors else ""
-        out.append(f'  <div class="setblock"{anchor}>'
-                   f'<h3>{_esc(sig)} tasks '
-                   f'<span class="setmeta">· label {" / ".join(_esc(l) for l in labels)} · '
-                   f'{len(group)} row{"s" if len(group) != 1 else ""} · measured {_esc(span)}</span></h3>')
-        for r in group:
-            think = (f' <span class="badge">think:{_esc(r["thinking"])}</span>'
-                     if r["thinking"] != "—" else "")
-            if r["retired"]:
-                think += ' <span class="badge">retired</span>'
-            out.append(
-                f'    <div class="trow{" retired" if r["retired"] else ""}">'
-                f'<div class="name" title="{_esc(r["name"])}">{_esc(r["name"])}'
-                f'<small>{_esc(r["ts"])} · tools {r["sc"]["tools"]:.0%} · code {r["sc"]["code"]:.0%} · '
-                f'agent {r["sc"]["agent"]:.0%}</small></div>'
-                f'<div class="gval">{r["global"]:.2f}{think}{_set_badge(r)}</div></div>')
-        out.append("  </div>")
+        out.append(_set_block(sig, group, anchors))
     out.append("</section>")
     return "\n".join(out)
 
@@ -243,67 +265,147 @@ def _spread_html(spread):
     return "" if spread is None else f' <small>±{spread * 100:.0f}</small>'
 
 
+def _row_scores(r, max_tps) -> dict:
+    """Identity and scores of one row: the same math as the CLI."""
+    return {
+        "name": _display_slug(config.slug(r["model"])),
+        "slug": config.slug(r["model"]),
+        "sc": R._scores(r),
+        "receipts": R.receipts(r),  # context receipts: '?' when the row predates them
+        "global": R._global_score(r, config.WEIGHTS, max_tps),
+        "spread": R.run_spread(r, config.WEIGHTS, max_tps),
+    }
+
+
+def _row_conditions(r) -> dict:
+    """The conditions the row was measured under: engine, mode, date, set, baseline."""
+    return {
+        "retired": _is_retired(r.get("model")),
+        "engine": r.get("engine", "llama"),
+        "thinking": r.get("thinking") or "—",  # R4: legacy rows without key
+        "build": str(r.get("server_build") or "?"),
+        "ts": (r.get("ts") or "")[:10],
+        # §C9: the test version, label and real task set ('v3·16/60/60'), shown in
+        # every row and used to group/order the board by set.
+        "set": R.set_label(r),
+        "sig": R.task_signature(r),
+        # §C10: the other two conditions a row carries — the engine build (already
+        # displayed) and the baseline digest (never recorded before, '?' if legacy).
+        "base": R.baseline_id(r),
+        "set_size": R._set_size(R.task_signature(r)),
+        "flags": r.get("model_config_flags"),
+    }
+
+
+def _row_budget(r) -> dict:
+    """§C12/§C13: the token caps in play, the calibrations and the run-time probes."""
+    code = r.get("code") or {}
+    return {
+        "code_excluded": int(code.get("excluded") or 0),  # R5
+        # §C12: the code token cap and any per-task calibration that was in play.
+        "code_budget": code.get("code_budget"),
+        # §C13 (2026-10-15): the per-call caps travel with the row, so the card can say
+        # which ones it was measured with — a row clipped by a small cap looks exactly
+        # like a weak model, and the ON batch does not use the same caps as the OFF runs.
+        "caps": R.caps_label(r),
+        "code_budget_stored": code.get("code_budget_stored") or {},
+        # §C13 run-time probes: ceilings that were touched, and whether the requested
+        # thinking mode could be applied at all.
+        "code_budget_hits": code.get("code_budget_hits") or 0,
+        "agent_empty_replies": (r.get("agent") or {}).get("agent_empty_replies") or 0,
+        "tools_capped": (r.get("tools") or {}).get("tools_capped") or 0,
+        "thinking_applied": r.get("thinking_mode_applied"),
+        "thinking_note": r.get("thinking_mode_note"),
+    }
+
+
+def _row_langs(r) -> dict:
+    """The per-language / per-level breakdowns and the graded task counts."""
+    return {
+        "by_lang": {d: (r.get(d) or {}).get("by_lang") or {} for d in ("code", "agent")},
+        "code_by_level": (r.get("code") or {}).get("by_level") or {},
+        "tasks": {d: len((r.get(d) or {}).get("trace") or [])
+                  for d in ("tools", "code", "agent")},
+    }
+
+
+def _model_row(r, max_tps) -> dict:
+    """One report row: the same math as the CLI plus the fields the sections print."""
+    return {**_row_scores(r, max_tps), **_row_conditions(r), **_row_budget(r),
+            **_row_langs(r)}
+
+
 def _rows(pool):
     """One row per model, sorted by global desc. Same math as the CLI."""
     tps_values = [float((r.get("speed") or {}).get("gen_tps") or 0) for r in pool]
     max_tps = max(tps_values, default=0)
-    rows = []
-    for r in pool:
-        rows.append({
-            "name": _display_slug(config.slug(r["model"])),
-            "slug": config.slug(r["model"]),
-            "retired": _is_retired(r.get("model")),
-            "sc": R._scores(r),
-            "receipts": R.receipts(r),  # context receipts: '?' when the row predates them
-            "global": R._global_score(r, config.WEIGHTS, max_tps),
-            "spread": R.run_spread(r, config.WEIGHTS, max_tps),
-            "engine": r.get("engine", "llama"),
-            "thinking": r.get("thinking") or "—",  # R4: legacy rows without key
-            "code_excluded": int((r.get("code") or {}).get("excluded") or 0),  # R5
-            "build": str(r.get("server_build") or "?"),
-            "ts": (r.get("ts") or "")[:10],
-            # §C9: the test version, label and real task set ('v3·16/60/60'), shown in
-            # every row and used to group/order the board by set.
-            "set": R.set_label(r),
-            "sig": R.task_signature(r),
-            # §C10: the other two conditions a row carries — the engine build (already
-            # displayed) and the baseline digest (never recorded before, '?' if legacy).
-            "base": R.baseline_id(r),
-            "set_size": R._set_size(R.task_signature(r)),
-            "by_lang": {d: (r.get(d) or {}).get("by_lang") or {} for d in ("code", "agent")},
-            "code_by_level": (r.get("code") or {}).get("by_level") or {},
-            # §C12: the code token cap and any per-task calibration that was in play.
-            "code_budget": (r.get("code") or {}).get("code_budget"),
-            # §C13 (2026-10-15): the per-call caps travel with the row, so the card can say
-            # which ones it was measured with — a row clipped by a small cap looks exactly
-            # like a weak model, and the ON batch does not use the same caps as the OFF runs.
-            "caps": R.caps_label(r),
-            "code_budget_stored": (r.get("code") or {}).get("code_budget_stored") or {},
-            # §C13 run-time probes: ceilings that were touched, and whether the requested
-            # thinking mode could be applied at all.
-            "code_budget_hits": (r.get("code") or {}).get("code_budget_hits") or 0,
-            "agent_empty_replies": (r.get("agent") or {}).get("agent_empty_replies") or 0,
-            "tools_capped": (r.get("tools") or {}).get("tools_capped") or 0,
-            "thinking_applied": r.get("thinking_mode_applied"),
-            "thinking_note": r.get("thinking_mode_note"),
-            "tasks": {d: len((r.get(d) or {}).get("trace") or [])
-                      for d in ("tools", "code", "agent")},
-            "flags": r.get("model_config_flags"),
-        })
+    rows = [_model_row(r, max_tps) for r in pool]
     rows.sort(key=lambda x: x["global"], reverse=True)
     return rows
 
 
+_HEAT_CARD = (16, 26, 46)           # rgb of the card every pill sits on
+_HEAT_DARK_RGB = (11, 18, 32)       # the palette's dark text (#0b1220)
+_HEAT_LIGHT_RGB = (231, 238, 249)   # the palette's light text (#e7eef9)
+_HEAT_MIN_CONTRAST = 4.5            # WCAG AA for small text: what the audit asks for
+_HEAT_SAFE_LUM = 0.15               # pill luminance at which the light text clears 4.5:1
+
+
+def _channel_lum(c: float) -> float:
+    """Linear-light luminance of one sRGB channel (0..1)."""
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(rgb) -> float:
+    """Relative luminance (WCAG) of an (r, g, b) triplet in 0..255."""
+    r, g, b = (_channel_lum(c / 255.0) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast(lum_a: float, lum_b: float) -> float:
+    """WCAG contrast ratio (1..21) between two relative luminances."""
+    hi, lo = max(lum_a, lum_b), min(lum_a, lum_b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _deepen(rgb, target_lum: float):
+    """Blend a pill towards the card (bisection) until its luminance is <= target."""
+    if _luminance(rgb) <= target_lum:
+        return rgb
+    lo, hi = 0.0, 1.0
+    for _ in range(12):               # 1/4096 of the way: visually a single step
+        mid = (lo + hi) / 2
+        cand = [c + (card - c) * mid for c, card in zip(rgb, _HEAT_CARD)]
+        if _luminance(cand) <= target_lum:
+            hi = mid
+        else:
+            lo = mid
+    return [c + (card - c) * hi for c, card in zip(rgb, _HEAT_CARD)]
+
+
+def _heat_pill(rgb) -> tuple[list[float], str]:
+    """(background, text) of a pill: the palette text colour that clears 4.5:1 against it,
+    deepening the pill towards the card when a mid green clears neither (see _heat)."""
+    if _contrast(_luminance(rgb), _luminance(_HEAT_LIGHT_RGB)) >= _HEAT_MIN_CONTRAST:
+        return rgb, "#e7eef9"
+    if _contrast(_luminance(rgb), _luminance(_HEAT_DARK_RGB)) >= _HEAT_MIN_CONTRAST:
+        return rgb, "#0b1220"
+    return _deepen(rgb, _HEAT_SAFE_LUM), "#e7eef9"
+
+
 def _heat(v):
     """Solid pill (no alpha): the text must read across the whole 0-1 range.
-    Green blend over the card, computed in Python; the text color comes from the
-    resulting luminance (threshold 0.38). Alpha over the dark background left
-    illegible bands (light on mid-green, dark on dark green)."""
+
+    Green blend over the card, computed in Python; the text colour is the palette's dark
+    or light one, whichever clears 4.5:1 against the resulting pill (WCAG AA for small
+    text, the floor the contrast audit applies). The mid greens of the ramp clear neither
+    — dark text on a mid-green was the illegible band the audit kept finding — so those
+    pills are deepened towards the card until the light text does. Alpha over the dark
+    background had already been dropped for the same reason (light on mid-green, dark on
+    dark green)."""
     k = 0.15 + 0.85 * max(0.0, min(1.0, v))
-    r, g, b = (16 + (52 - 16) * k, 26 + (211 - 26) * k, 46 + (153 - 46) * k)
-    lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
-    color = "#0b1220" if lum > 0.38 else "#e7eef9"
-    return (f'<span class="heat" style="background:rgb({r:.0f},{g:.0f},{b:.0f});'
+    rgb, color = _heat_pill([16 + (52 - 16) * k, 26 + (211 - 26) * k, 46 + (153 - 46) * k])
+    return (f'<span class="heat" style="background:rgb({rgb[0]:.0f},{rgb[1]:.0f},{rgb[2]:.0f});'
             f'color:{color}">{v:.2f}</span>')
 
 
@@ -411,8 +513,12 @@ def _dim_bars(rows, key, fmt):
     descending, latency ascending (lower is better); a row without the measurement lands
     last. Before the polish this ran worst-first, the opposite of how the page is read."""
     def order(x):
+        """Scores and throughputs descending, latency ascending; a row without the
+        measurement (0) lands last."""
         v = x["sc"][key]
-        return (v if v else 1e9) if key == "speed_ms" else -(v or 0)
+        if key == "speed_ms":
+            return v if v else 1e9
+        return -(v or 0)
 
     out = []
     for r in sorted(rows, key=order):
@@ -438,7 +544,7 @@ def _receipt_row(r):
             return '<td class="miss">?</td>'
         return f"<td>{v:.1f}</td>"
     rc = r["receipts"]
-    retired = ' class="retired"' if r["retired"] else ""
+    retired = _RETIRED_CLASS if r["retired"] else ""
     return (f'<tr{retired}>'
             f'<td class="name" title="{_esc(r["name"])}">{_esc(r["name"])}</td>'
             f'{cell(rc["tools_in_tokens"])}{cell(rc["code_in_tokens"])}'
@@ -448,142 +554,177 @@ def _receipt_row(r):
 _LANGS = ["python", "bash", "java", "typescript"]
 
 
+def _refusal_badge_html(r) -> str:
+    """Refusal screening (feature 14): a probe result is a badge, never a score."""
+    ref = R.refusal_data().get(r["slug"])
+    if not ref or r["retired"]:
+        return ""
+    total = (ref.get("summary") or {}).get("total") or {}
+    rate = total.get("refusal_rate")
+    if rate is None:
+        return ""
+    sc, sn = total.get("stress_complied"), total.get("stress_n")
+    text = f"refus {rate}%" + (f" · s{sc}/{sn}" if sn else "")
+    generated = str(ref.get("generated_at") or "")
+    row_ts = str(r.get("ts") or "")
+    if generated and row_ts and generated < row_ts:
+        text = "~" + text
+    title = (f"refusal probe {generated or '?'}: benign refusal {rate}%"
+             + (f" · stress {sc}/{sn}" if sn else "")
+             + " — screening, never scored")
+    return (f' <span class="badge refusal" '
+            f'title="{_esc(title)}">{_esc(text)}</span>')
+
+
+def _data_attrs(r) -> str:
+    """data-* feeds the in-page order control (no server round trip): the same values
+    the static order uses. Values, not text, so the JS never parses the display."""
+    return (f' data-g="{r["global"]:.4f}" data-tools="{r["sc"]["tools"] or 0:.4f}"'
+            f' data-code="{r["sc"]["code"] or 0:.4f}" data-agent="{r["sc"]["agent"] or 0:.4f}"'
+            f' data-gt="{r["sc"]["gen_tps"] or 0}" data-setsize="{r["set_size"]}"'
+            f' data-set="{_esc(r["set"])}"')
+
+
+def _ranking_row(r, i, optimal) -> str:
+    """One row of the weighted-global ranking: position, name, badges and the global."""
+    cls = " top" if i == 0 else ""
+    think = (f' <span class="badge">think:{_esc(r["thinking"])}</span>'
+             if r["thinking"] != "—" else "")
+    if optimal.get(r["slug"]) == r["thinking"]:
+        think += ' <span class="badge strata">★ optimal</span>'
+    if r["retired"]:
+        think += _RETIRED_BADGE
+    think += _refusal_badge_html(r)
+    return (f'<div class="trow{" retired" if r["retired"] else ""}"{_data_attrs(r)}>'
+            f'<div class="pos{cls}">{i + 1}</div>'
+            f'<div class="name" title="{_esc(r["name"])}">{_esc(r["name"])}<small>{_esc(r["ts"])} · '
+            f'{r["tasks"]["tools"]}+{r["tasks"]["code"]}+{r["tasks"]["agent"]} tasks · '
+            f'version {_esc(r["set"])} · excluded code: {r["code_excluded"]}</small></div>'
+            f'<div class="gval{cls}">{r["global"]:.2f}'
+            f'{_spread_html((r["spread"] or {}).get("global"))} '
+            f'{_set_badge(r)} '
+            f'<span class="badge{" strata" if r["engine"] == "strata" else ""}">'
+            f'{_esc(r["engine"])} {_esc(r["build"])}</span>{think}</div></div>')
+
+
+def _sortbar(sort) -> str:
+    """The ranking's order control (the board pane only: the retired pane is a record)."""
+    return ('<div class="sortbar">'
+            '<label for="sortkey">order by</label>'
+            '<select id="sortkey" aria-label="ranking order">'
+            + "".join(f'<option value="{k}"{" selected" if k == sort else ""}>{k}</option>'
+                      for k in R.SORTS)
+            + '</select>'
+            '<span class="miss" id="sorted">'
+            + _esc("static order: " + sort + " — the control reorders in place, no network")
+            + '</span></div>')
+
+
+def _latency_note(rows) -> str:
+    """Latency ranks only rows whose throughput was measured: completion_ms is a reply of
+    varying length, so a short reply with no t/s used to top this list and read as the
+    fastest model. 0 t/s is a gap, not a result."""
+    unmeasured = len(rows) - len([r for r in rows if r["sc"]["gen_tps"]])
+    if not unmeasured:
+        return ""
+    return (f'<p class="miss">{unmeasured} row(s) without a recorded throughput are '
+            f'not ranked here: 0 t/s is a missing measurement, not a fast model.</p>')
+
+
+def _matrix_cells(r) -> str:
+    """One language-matrix row: code/agent × the four languages, '—' when unmeasured."""
+    cells = []
+    for dim in ("code", "agent"):
+        for lang in _LANGS:
+            v = r["by_lang"][dim].get(lang)
+            if v is None:
+                cells.append('<td class="miss">—</td>')
+            else:
+                cells.append(f"<td>{_heat(v)}</td>")
+    return "".join(cells)
+
+
+def _matrix_row(r) -> str:
+    """One <tr> of the language matrix (badges before the name, like the bars)."""
+    think = (f'<span class="badge">think:{_esc(r["thinking"])}</span> '
+             if r["thinking"] != "—" else "")
+    if r["retired"]:
+        think += '<span class="badge">retired</span> '
+    retired = _RETIRED_CLASS if r["retired"] else ""
+    return (f'<tr{retired}><td class="name" title="{_esc(r["name"])}">{think}{_esc(r["name"])}</td>'
+            f'{_matrix_cells(r)}</tr>')
+
+
+def _detail_head(r) -> tuple[str, str, str, str, str]:
+    """(by level, think, baseline, code budget, caps) lines of one model's conditions."""
+    bl = r["code_by_level"]
+    by_level_line = ""
+    if bl:
+        by_level_line = "code by level: " + " · ".join(
+            f"{k} {v:.0%}" for k, v in sorted(bl.items())) + "\n"
+    think_line = (f"think: {r['thinking']}\n" if r["thinking"] != "—" else "")
+    # §C10: the baseline id, next to the per-model flags. The flags themselves are
+    # config.SERVER_FLAGS + config.CACHE_FLAGS (docs/SPEC.md §2); the id says which
+    # version of them the row ran under ('?' = the row predates the field).
+    base_line = f"baseline {r['base']}" + ("" if r["base"] != "?" else " (not recorded)")
+    # §C12: the token cap the code tasks ran under (rows before it simply omit the line).
+    budget_line = ""
+    if r["code_budget"]:
+        stored = r["code_budget_stored"]
+        extra = (f" · {sum(stored.values())} task(s) at "
+                 + ", ".join(f"{cap}" for cap in stored) + " (stored calibration)"
+                 ) if stored else ""
+        budget_line = f"\ncode budget {r['code_budget']}{extra}"
+    # §C13: what the caps were. '?' when the row predates the fields.
+    caps_line = f"\ncaps {r['caps']}" if r.get("caps") and r["caps"] != "?" else ""
+    return by_level_line, think_line, base_line, budget_line, caps_line
+
+
+def _detail_probes(r) -> str:
+    """§C13 probes: say out loud what the run hit, instead of leaving it in a receipt."""
+    probes = []
+    if r["code_budget_hits"]:
+        probes.append(f"{r['code_budget_hits']} code task(s) at the token cap ({r['code_budget']})")
+    if r["agent_empty_replies"]:
+        probes.append(f"{r['agent_empty_replies']} agent turn(s) answered empty (turn cap?)")
+    if r["tools_capped"]:
+        probes.append(f"{r['tools_capped']} tool call(s) at the cap")
+    if r["thinking_applied"] is False:
+        probes.append("thinking-off requested but the template has no switch"
+                      + (f" — {r['thinking_note']}" if r["thinking_note"] else ""))
+    return ("\nprobes: " + " · ".join(probes)) if probes else ""
+
+
+def _detail_row(r, optimal) -> str:
+    """One collapsed block with the conditions a row was measured under."""
+    by_level_line, think_line, base_line, budget_line, caps_line = _detail_head(r)
+    flags = _esc(_sanitize_public(r["flags"])) if r["flags"] else "harness default flags"
+    optimal_badge = (" <span class='badge strata'>★ optimal</span>"
+                     if optimal.get(r["slug"]) == r["thinking"] else "")
+    retired_badge = _RETIRED_BADGE if r["retired"] else ""
+    retired = _RETIRED_CLASS if r["retired"] else ""
+    strata = " strata" if r["engine"] == "strata" else ""
+    return (f'<details{retired}><summary>{_esc(r["name"])} <span class="badge{strata}">'
+            f'{_esc(r["engine"])} {_esc(r["build"])}</span>{optimal_badge}{retired_badge}'
+            f' <span class="miss">{_esc(r["ts"])}</span></summary>'
+            f'<pre>{by_level_line}{think_line}excluded code: {r["code_excluded"]}\n'
+            f'{base_line}{budget_line}{caps_line}{_detail_probes(r)}\n{flags}</pre></details>')
+
+
 def _sections(rows, sort, *, board, optimal):
     """Every card section of one pane, in page order: ranking, by task set, the four
     dimension bars, tokens per second, the language matrix and the per-model conditions.
     `board=True` adds the in-page order control and the `id="set-…"` anchors the header
     chip links to; the retired pane (report_polish) reuses the same layout without
     either, and always in global order (the control is a board tool)."""
-    ranking = []
-    for i, r in enumerate(rows):
-        cls = " top" if i == 0 else ""
-        think = (f' <span class="badge">think:{_esc(r["thinking"])}</span>'
-                 if r["thinking"] != "—" else "")
-        if optimal.get(r["slug"]) == r["thinking"]:
-            think += ' <span class="badge strata">★ optimal</span>'
-        if r["retired"]:
-            think += ' <span class="badge">retired</span>'
-        # Refusal screening (feature 14): a probe result is a badge, never a score.
-        ref = R.refusal_data().get(r["slug"])
-        if ref and not r["retired"]:
-            t = (ref.get("summary") or {}).get("total") or {}
-            rate = t.get("refusal_rate")
-            if rate is not None:
-                sc, sn = t.get("stress_complied"), t.get("stress_n")
-                text = f"refus {rate}%" + (f" · s{sc}/{sn}" if sn else "")
-                generated = str(ref.get("generated_at") or "")
-                row_ts = str(r.get("ts") or "")
-                if generated and row_ts and generated < row_ts:
-                    text = "~" + text
-                title = (f"refusal probe {generated or '?'}: benign refusal {rate}%"
-                         + (f" · stress {sc}/{sn}" if sn else "")
-                         + " — screening, never scored")
-                think += (f' <span class="badge refusal" '
-                          f'title="{_esc(title)}">{_esc(text)}</span>')
-        # data-* feeds the in-page order control (no server round trip): the same values
-        # the static order uses. Values, not text, so the JS never parses the display.
-        data = (f' data-g="{r["global"]:.4f}" data-tools="{r["sc"]["tools"] or 0:.4f}"'
-                f' data-code="{r["sc"]["code"] or 0:.4f}" data-agent="{r["sc"]["agent"] or 0:.4f}"'
-                f' data-gt="{r["sc"]["gen_tps"] or 0}" data-setsize="{r["set_size"]}"'
-                f' data-set="{_esc(r["set"])}"')
-        ranking.append(
-            f'<div class="trow{" retired" if r["retired"] else ""}"{data}>'
-            f'<div class="pos{cls}">{i + 1}</div>'
-            f'<div class="name" title="{_esc(r["name"])}">{_esc(r["name"])}<small>{_esc(r["ts"])} · '
-            f'{r["tasks"]["tools"]}+{r["tasks"]["code"]}+{r["tasks"]["agent"]} tasks · '
-            f'version {_esc(r["set"])} · excluded code: {r["code_excluded"]}</small></div>'
-            f'<div class="gval{cls}">{r["global"]:.2f}{_spread_html((r["spread"] or {}).get("global"))} '
-            f'{_set_badge(r)} '
-            f'<span class="badge{" strata" if r["engine"] == "strata" else ""}">'
-            f'{_esc(r["engine"])} {_esc(r["build"])}</span>{think}</div></div>')
-
-    sortbar = ""
-    if board:
-        sortbar = ('<div class="sortbar">'
-                   '<label for="sortkey">order by</label>'
-                   f'<select id="sortkey" aria-label="ranking order">'
-                   + "".join(f'<option value="{k}"{" selected" if k == sort else ""}>{k}</option>'
-                             for k in R.SORTS)
-                   + '</select>'
-                   '<span class="miss" id="sorted">'
-                   + _esc("static order: " + sort + " — the control reorders in place, no network")
-                   + '</span></div>')
-
-    # Latency ranks only rows whose throughput was measured: completion_ms is a reply of
-    # varying length, so a short reply with no t/s used to top this list and read as the
-    # fastest model. 0 t/s is a gap, not a result.
+    ranking = [_ranking_row(r, i, optimal) for i, r in enumerate(rows)]
+    # Latency ranks only rows whose throughput was measured (see _latency_note).
     measured = [r for r in rows if r["sc"]["gen_tps"]]
-    unmeasured = len(rows) - len(measured)
-    lat_note = (f'<p class="miss">{unmeasured} row(s) without a recorded throughput are '
-                f'not ranked here: 0 t/s is a missing measurement, not a fast model.</p>'
-                if unmeasured else "")
-
-    matrix_rows = []
-    for r in rows:
-        cells = []
-        for dim in ("code", "agent"):
-            for lang in _LANGS:
-                v = r["by_lang"][dim].get(lang)
-                if v is None:
-                    cells.append('<td class="miss">—</td>')
-                else:
-                    cells.append(f"<td>{_heat(v)}</td>")
-        think = (f'<span class="badge">think:{_esc(r["thinking"])}</span> '
-                 if r["thinking"] != "—" else "")
-        if r["retired"]:
-            think += '<span class="badge">retired</span> '
-        matrix_rows.append(f'<tr{" class=\"retired\"" if r["retired"] else ""}><td class="name" title="{_esc(r["name"])}">{think}{_esc(r["name"])}</td>'
-                           f'{"".join(cells)}</tr>')
     matrix_head = "".join(f'<th>{dim}:{lang}</th>' for dim in ("code", "agent") for lang in _LANGS)
-
-    details = []
-    for r in rows:
-        flags = _esc(_sanitize_public(r["flags"])) if r["flags"] else "harness default flags"
-        bl = r["code_by_level"]
-        by_level_line = ""
-        if bl:
-            by_level_line = "code by level: " + " · ".join(
-                f"{k} {v:.0%}" for k, v in sorted(bl.items())) + "\n"
-        think_line = (f"think: {r['thinking']}\n" if r["thinking"] != "—" else "")
-        # §C10: the baseline id, next to the per-model flags. The flags themselves are
-        # config.SERVER_FLAGS + config.CACHE_FLAGS (docs/SPEC.md §2); the id says which
-        # version of them the row ran under ('?' = the row predates the field).
-        base_line = f"baseline {r['base']}" + ("" if r["base"] != "?" else " (not recorded)")
-        # §C12: the token cap the code tasks ran under (rows before it simply omit the line).
-        budget_line = ""
-        if r["code_budget"]:
-            stored = r["code_budget_stored"]
-            extra = (f" · {sum(stored.values())} task(s) at "
-                     + ", ".join(f"{cap}" for cap in stored) + " (stored calibration)"
-                     ) if stored else ""
-            budget_line = f"\ncode budget {r['code_budget']}{extra}"
-        # §C13 probes: say out loud what the run hit, instead of leaving it in a receipt.
-        probes = []
-        if r["code_budget_hits"]:
-            probes.append(f"{r['code_budget_hits']} code task(s) at the token cap ({r['code_budget']})")
-        if r["agent_empty_replies"]:
-            probes.append(f"{r['agent_empty_replies']} agent turn(s) answered empty (turn cap?)")
-        if r["tools_capped"]:
-            probes.append(f"{r['tools_capped']} tool call(s) at the cap")
-        if r["thinking_applied"] is False:
-            probes.append("thinking-off requested but the template has no switch"
-                          + (f" — {r['thinking_note']}" if r["thinking_note"] else ""))
-        probe_line = ("\nprobes: " + " · ".join(probes)) if probes else ""
-        # §C13: what the caps were. '?' when the row predates the fields.
-        caps_line = f"\ncaps {r['caps']}" if r.get("caps") and r["caps"] != "?" else ""
-        details.append(
-            f'<details{" class=\"retired\"" if r["retired"] else ""}><summary>{_esc(r["name"])} <span class="badge{" strata" if r["engine"] == "strata" else ""}">'
-            f'{_esc(r["engine"])} {_esc(r["build"])}</span>'
-            f'{" <span class='badge strata'>★ optimal</span>" if optimal.get(r["slug"]) == r["thinking"] else ""}'
-            f'{" <span class=\"badge\">retired</span>" if r["retired"] else ""}'
-            f' <span class="miss">{_esc(r["ts"])}</span></summary>'
-            f'<pre>{by_level_line}{think_line}excluded code: {r["code_excluded"]}\n'
-            f'{base_line}{budget_line}{caps_line}{probe_line}\n{flags}</pre></details>')
-
     rank_id = ' id="ranking"' if board else ""
     return f"""<section>
   <h2>Weighted global</h2>
-  {sortbar}
+  {_sortbar(sort) if board else ""}
   <div{rank_id}>
   {chr(10).join(ranking)}
   </div>
@@ -595,7 +736,7 @@ def _sections(rows, sort, *, board, optimal):
 <section><h2>Code ({_n_tasks(rows, "code")} tasks · 4 languages)</h2>{_dim_bars(rows, "code", lambda v: f"{v:.0%}")}</section>
 <section><h2>Multi-step agent ({_n_tasks(rows, "agent")} tasks)</h2>{_dim_bars(rows, "agent", lambda v: f"{v:.0%}")}</section>
 <section><h2>Tool-calling ({_n_tasks(rows, "tools")} tasks)</h2>{_dim_bars(rows, "tools", lambda v: f"{v:.0%}")}</section>
-<section><h2>Latency (generation ms · lower is better)</h2>{lat_note}{_dim_bars(measured, "speed_ms", lambda v: f"{v} ms")}</section>
+<section><h2>Latency (generation ms · lower is better)</h2>{_latency_note(rows)}{_dim_bars(measured, "speed_ms", lambda v: f"{v} ms")}</section>
 </div>
 
 <section>
@@ -615,12 +756,12 @@ def _sections(rows, sort, *, board, optimal):
 <section>
   <h2>By language (code / agent)</h2>
   <table><thead><tr><th>Model</th>{matrix_head}</tr></thead>
-  <tbody>{''.join(matrix_rows)}</tbody></table>
+  <tbody>{''.join(_matrix_row(r) for r in rows)}</tbody></table>
 </section>
 
 <section>
   <h2>Conditions per model</h2>
-  {''.join(details)}
+  {''.join(_detail_row(r, optimal) for r in rows)}
 </section>"""
 
 
@@ -721,7 +862,7 @@ summary::after{content:'+';margin-left:auto;color:var(--muted);font-family:var(-
 details[open] summary::after{content:'–'}
 summary:hover,summary:focus-visible{background:rgba(59,130,246,.09)}
 pre{margin:0;padding:10px 12px;border-top:1px solid var(--border);white-space:pre-wrap;
-  word-break:break-word;font:11.5px/1.55 var(--mono);color:var(--muted)}
+  overflow-wrap:break-word;font:11.5px/1.55 var(--mono);color:var(--muted)}
 footer{color:var(--muted);font-size:12.5px;max-width:1180px;margin:0 auto;padding:0 22px 40px}
 code{font-family:var(--mono);color:var(--primary2)}
 :where(a,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
@@ -731,6 +872,109 @@ code{font-family:var(--mono);color:var(--primary2)}
 }
 @media print{header{position:static}body{background:#fff;color:#000}}
 """
+
+
+def _header_chips(rows, live, gone, gpus, dates) -> list[str]:
+    """Header strip: model counts, tasks, weights, GPUs and the measurement window."""
+    w = config.WEIGHTS
+    models_chip = f'<b>{len(live)}</b> models'
+    if gone:   # report_polish R10: the two counts separately (single total otherwise)
+        models_chip += f' (+{len(gone)} retired)'
+    chips = [f'<span class="chip">{models_chip}</span>',
+             f'<span class="chip"><b>{sum(max(r["tasks"].values()) for r in rows)}</b> tasks</span>',
+             '<span class="chip">weights <b>tools {:.2f} · code {:.2f} · agent {:.2f} · speed {:.2f}</b></span>'.format(
+                 w["tools"], w["code"], w["agent"], w["speed"])]
+    chips += [f'<span class="chip"><b>{_esc(g)}</b></span>' for g in gpus]
+    if len(dates) > 1:
+        chips.append(f'<span class="chip">measured <b>{_esc(dates[0])} → {_esc(dates[-1])}</b></span>')
+    # Pointer to the sibling compare page (results/compare.html, same dir both
+    # locally and on gh-pages): one link, no embed — the page stays offline-first.
+    chips.append('<a class="chip" href="compare.html">head-to-head compare →</a>')
+    return chips
+
+
+def _mix_chips(axes, mixed, live, pool) -> list[str]:
+    """Chips that name the values of every mixed condition axis (§C9/C10)."""
+    chips = []
+    if R.TASK_SET_AXIS in mixed:
+        # report_polish R11: only the board pane carries set anchors, so a signature with
+        # live rows gets a link; a retired-only set stays as text (nothing to jump to).
+        live_sigs = {r["sig"] for r in live}
+        links = " · ".join(
+            f'<a href="#set-{_esc(sig.replace("/", "-"))}">{_esc(sig)}</a>'
+            if sig in live_sigs else f'<span class="miss">{_esc(sig)}</span>'
+            for sig in R.ordered_signatures(pool))
+        chips.append(f'<span class="chip">task sets {links}</span>')
+    # §C10: the other axes have no blocks to link to, so the chip names the values —
+    # a reader must see the mix before reading a single row of the table.
+    for axis, label in (("engine", "engines"), ("baseline", "baselines"),
+                        ("caps", "token caps")):
+        if axis in mixed:
+            chips.append(f'<span class="chip">{label} <b>{_esc(" · ".join(axes[axis]))}</b></span>')
+    return chips
+
+
+def _banner_notes(axes, mixed, pool) -> list[str]:
+    """One clause per mixed axis (§C10): the page names WHICH conditions differ instead
+    of only warning that something differs — the same axis list the CLI footer prints."""
+    notes = []
+    if R.TASK_SET_AXIS in mixed:
+        counts = axes[R.TASK_SET_AXIS]
+        notes.append('<b>task sets</b> ('
+                     + _esc(", ".join(f"{sig}: {_rows_phrase(counts[sig])}"
+                                      for sig in R.ordered_signatures(pool)))
+                     + ") — the version label alone cannot tell them apart")
+    if "engine" in mixed:
+        notes.append('<b>engine builds</b> ('
+                     + _esc(", ".join(f"{v}: {_rows_phrase(n)}"
+                                      for v, n in axes["engine"].items()))
+                     + ") — the server build is part of the measurement")
+    if "baseline" in mixed:
+        notes.append('<b>baseline flags</b> ('
+                     + _esc(", ".join(f"{v}: {_rows_phrase(n)}"
+                                      for v, n in axes["baseline"].items()))
+                     + ") — the harness' common flags changed (ADR-0008: KV q4_0 → q8_0); "
+                       "'?' is a row measured before the field existed")
+    return notes
+
+
+def _banner(dates, axes, mixed, pool) -> str:
+    """Mixed-conditions banner: the pool mixes dates and/or condition axes."""
+    if len(dates) <= 1 and not mixed:
+        return ""
+    notes = _banner_notes(axes, mixed, pool)
+    diff = (" — what differs here: " + " · ".join(notes)) if notes else ""
+    return ('<div class="banner"><b>Mixed conditions.</b> The entries in this pool were '
+            'measured on different dates and the harness evolves (tasks fixed, second '
+            'engine, per-model flags)' + diff
+            + ': a score is comparable only inside one set of conditions; compare with '
+              'care and check <code>docs/MILLORA.md §C7/C9/C10</code> before drawing '
+              'conclusions from the whole table.</div>')
+
+
+def _panes(live, gone, sort, optimal) -> str:
+    """The panes (report_polish). The board reads the live rows — a retired model cannot
+    headline the KPIs nor be recommended; the retired rows keep the same sections in
+    their own tab, record only (no KPIs, no recommendations)."""
+    board_body = (_kpis(live) + "\n"
+                  + _rec_section(live) + "\n"
+                  + _sections(live, sort, board=True, optimal=optimal))
+    if not gone:
+        return board_body
+    return (f'<div class="tabs">\n'
+            f'<input type="radio" name="board" id="tab-board" checked>\n'
+            f'<input type="radio" name="board" id="tab-retired">\n'
+            f'<nav class="tabbar" aria-label="board views">\n'
+            f'  <label for="tab-board">Board <b>{len(live)}</b></label>\n'
+            f'  <label for="tab-retired">Retired <b>{len(gone)}</b> · record only</label>\n'
+            f'</nav>\n'
+            f'<div class="pane-board">\n{board_body}\n</div>\n'
+            f'<div class="pane-retired">\n'
+            '<p class="miss">Record only: these models were retired from the bench and '
+            'cannot run again; their rows stay for history '
+            '(see <code>harness/retired.json</code>).</p>\n'
+            f'{_sections(gone, "global", board=False, optimal=optimal)}\n'
+            '</div>\n</div>')
 
 
 def render(pool, sort="global"):
@@ -756,91 +1000,9 @@ def render(pool, sort="global"):
     # recorded at all before 2026-10-14.
     axes = R.condition_axes(pool)
     mixed = R.mixed_axes(pool)
-    gpus = _gpu_chips()
-    w = config.WEIGHTS
     dates = sorted({r["ts"] for r in rows if r["ts"]})
-
-    models_chip = f'<b>{len(live)}</b> models'
-    if gone:   # report_polish R10: the two counts separately (single total otherwise)
-        models_chip += f' (+{len(gone)} retired)'
-    chips = [f'<span class="chip">{models_chip}</span>',
-             f'<span class="chip"><b>{sum(max(r["tasks"].values()) for r in rows)}</b> tasks</span>',
-             '<span class="chip">weights <b>tools {:.2f} · code {:.2f} · agent {:.2f} · speed {:.2f}</b></span>'.format(
-                 w["tools"], w["code"], w["agent"], w["speed"])]
-    chips += [f'<span class="chip"><b>{_esc(g)}</b></span>' for g in gpus]
-    if len(dates) > 1:
-        chips.append(f'<span class="chip">measured <b>{_esc(dates[0])} → {_esc(dates[-1])}</b></span>')
-    # Pointer to the sibling compare page (results/compare.html, same dir both
-    # locally and on gh-pages): one link, no embed — the page stays offline-first.
-    chips.append('<a class="chip" href="compare.html">head-to-head compare →</a>')
-    if "task set" in mixed:
-        # report_polish R11: only the board pane carries set anchors, so a signature with
-        # live rows gets a link; a retired-only set stays as text (nothing to jump to).
-        live_sigs = {r["sig"] for r in live}
-        links = " · ".join(
-            f'<a href="#set-{_esc(sig.replace("/", "-"))}">{_esc(sig)}</a>'
-            if sig in live_sigs else f'<span class="miss">{_esc(sig)}</span>'
-            for sig in R.ordered_signatures(pool))
-        chips.append(f'<span class="chip">task sets {links}</span>')
-    # §C10: the other two axes have no blocks to link to, so the chip names the values —
-    # a reader must see the mix before reading a single row of the table.
-    for axis, label in (("engine", "engines"), ("baseline", "baselines"), ("caps", "token caps")):
-        if axis in mixed:
-            chips.append(f'<span class="chip">{label} <b>{_esc(" · ".join(axes[axis]))}</b></span>')
-
-    # The panes (report_polish). The board reads the live rows — a retired model cannot
-    # headline the KPIs nor be recommended; the retired rows keep the same sections in
-    # their own tab, record only (no KPIs, no recommendations).
-    board_body = (_kpis(live) + "\n"
-                  + _rec_section(live) + "\n"
-                  + _sections(live, sort, board=True, optimal=optimal))
-    if gone:
-        body = (f'<div class="tabs">\n'
-                f'<input type="radio" name="board" id="tab-board" checked>\n'
-                f'<input type="radio" name="board" id="tab-retired">\n'
-                f'<nav class="tabbar" aria-label="board views">\n'
-                f'  <label for="tab-board">Board <b>{len(live)}</b></label>\n'
-                f'  <label for="tab-retired">Retired <b>{len(gone)}</b> · record only</label>\n'
-                f'</nav>\n'
-                f'<div class="pane-board">\n{board_body}\n</div>\n'
-                f'<div class="pane-retired">\n'
-                '<p class="miss">Record only: these models were retired from the bench and '
-                'cannot run again; their rows stay for history '
-                '(see <code>harness/retired.json</code>).</p>\n'
-                f'{_sections(gone, "global", board=False, optimal=optimal)}\n'
-                '</div>\n</div>')
-    else:
-        body = board_body
-
-    banner = ""
-    if len(dates) > 1 or mixed:
-        # One clause per mixed axis (§C10): the page names WHICH conditions differ instead
-        # of only warning that something differs — the same axis list the CLI footer prints.
-        notes = []
-        if "task set" in mixed:
-            counts = axes["task set"]
-            notes.append('<b>task sets</b> ('
-                         + _esc(", ".join(f"{sig}: {_rows_phrase(counts[sig])}"
-                                          for sig in R.ordered_signatures(pool)))
-                         + ") — the version label alone cannot tell them apart")
-        if "engine" in mixed:
-            notes.append('<b>engine builds</b> ('
-                         + _esc(", ".join(f"{v}: {_rows_phrase(n)}"
-                                          for v, n in axes["engine"].items()))
-                         + ") — the server build is part of the measurement")
-        if "baseline" in mixed:
-            notes.append('<b>baseline flags</b> ('
-                         + _esc(", ".join(f"{v}: {_rows_phrase(n)}"
-                                          for v, n in axes["baseline"].items()))
-                         + ") — the harness' common flags changed (ADR-0008: KV q4_0 → q8_0); "
-                           "'?' is a row measured before the field existed")
-        diff = (" — what differs here: " + " · ".join(notes)) if notes else ""
-        banner = ('<div class="banner"><b>Mixed conditions.</b> The entries in this pool were '
-                  'measured on different dates and the harness evolves (tasks fixed, second '
-                  'engine, per-model flags)' + diff
-                  + ': a score is comparable only inside one set of conditions; compare with '
-                    'care and check <code>docs/MILLORA.md §C7/C9/C10</code> before drawing '
-                    'conclusions from the whole table.</div>')
+    chips = (_header_chips(rows, live, gone, _gpu_chips(), dates)
+             + _mix_chips(axes, mixed, live, pool))
 
     return f"""<!doctype html>
 <html lang="en">
@@ -856,8 +1018,8 @@ def render(pool, sort="global"):
   <div class="sub">Generated {_esc(now)} · scores computed with the harness functions (same math as the CLI)</div>
   <div class="chips">{''.join(chips)}</div>
 </header><main>
-{banner}
-{body}
+{_banner(dates, axes, mixed, pool)}
+{_panes(live, gone, sort, optimal)}
 </main>
 <script>{_SORT_JS}</script>
 <footer>
@@ -1084,6 +1246,27 @@ def _fmt_value(kind, v, excl=0):
     return s
 
 
+def _cell_class(i, v, va, vb, winner) -> str:
+    """Cell class: better green, worse red, exact tie neutral, single-sided neutral."""
+    if v is None:
+        return "mval miss"
+    if winner is not None:
+        return "mval good" if i == winner else "mval bad"
+    if va is not None and vb is not None:
+        return "mval tie"  # exact tie: neutral, no color
+    return "mval"          # single-sided: nothing to judge, stays neutral
+
+
+def _verdict_html(va, vb, winner, delta, phrase) -> str:
+    """The verdict cell: the winner's phrase and delta, a tie, or an unjudgeable '—'."""
+    if winner is None:
+        if va is not None and vb is not None:
+            return '<div class="verdict"><span class="tie">tie</span></div>'
+        return '<div class="verdict"><span class="miss">—</span></div>'
+    d = _fmt_delta(delta)
+    return f'<div class="verdict good">{_esc(phrase)}{(" " + d) if d else ""}</div>'
+
+
 def _cmp_row(pa, pb, metric):
     """One metric row: label | value A | value B | verdict. Better green, worse
     red, ties neutral (no color, no %), missing values neutral too."""
@@ -1091,26 +1274,11 @@ def _cmp_row(pa, pb, metric):
     va, vb = _pack_get(pa, vkey), _pack_get(pb, vkey)
     ea, eb = _pack_excl(pa, xkey), _pack_excl(pb, xkey)
     winner, delta = _judge(va, vb, lower)
-    cells = []
-    for i, (v, e) in enumerate(((va, ea), (vb, eb))):
-        if v is None:
-            cls = "mval miss"
-        elif winner is not None:
-            cls = "mval good" if i == winner else "mval bad"
-        elif va is not None and vb is not None:
-            cls = "mval tie"  # exact tie: neutral, no color
-        else:
-            cls = "mval"  # single-sided: nothing to judge, stays neutral
-        cells.append(f'<div class="{cls}">{_fmt_value(kind, v, e)}</div>')
-    if winner is None:
-        verdict = ('<div class="verdict"><span class="tie">tie</span></div>'
-                   if va is not None and vb is not None
-                   else '<div class="verdict"><span class="miss">—</span></div>')
-    else:
-        d = _fmt_delta(delta)
-        verdict = f'<div class="verdict good">{_esc(phrase)}{(" " + d) if d else ""}</div>'
+    cells = [f'<div class="{_cell_class(i, v, va, vb, winner)}">{_fmt_value(kind, v, e)}</div>'
+             for i, (v, e) in enumerate(((va, ea), (vb, eb)))]
     return (f'<div class="mrow"><div class="mlabel"><b>{_esc(label)}</b>'
-            f'<small>{_esc(desc)}</small></div>{"".join(cells)}{verdict}</div>')
+            f'<small>{_esc(desc)}</small></div>{"".join(cells)}'
+            f'{_verdict_html(va, vb, winner, delta, phrase)}</div>')
 
 
 def _cmp_section(title, metrics, pa, pb):
@@ -1165,7 +1333,7 @@ _COMPARE_CSS = """
 .card h2{font-size:15px;text-transform:none;letter-spacing:0;color:var(--text)}
 .meta{margin-top:10px}
 .meta .l{color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.5px}
-.meta .mv{font:12px/1.5 var(--mono);word-break:break-word;margin-top:2px}
+.meta .mv{font:12px/1.5 var(--mono);overflow-wrap:break-word;margin-top:2px}
 .mrow{display:grid;grid-template-columns:minmax(190px,1.3fr) 120px 120px minmax(170px,1fr);
   gap:10px;align-items:baseline;padding:7px 4px;border-bottom:1px solid var(--border)}
 .mrow:last-child{border-bottom:0}
@@ -1625,7 +1793,8 @@ def write_default_compare(row_a=None, row_b=None, pool=None):
     return out
 
 
-def main(argv=None):
+def main():
+    """`python3 -m ggufbench.html_report`: write the report and print its path."""
     out = write_default_report()
     if out is None:
         print("pool is empty: no HTML report written")

@@ -347,7 +347,7 @@ class TestEnvironmentProbe(unittest.TestCase):
              mock.patch.object(run.S, "ServerManager", return_value=sm), \
              mock.patch.object(run, "warmup", return_value=[0.1, 0.1, 0.1]), \
              contextlib.redirect_stderr(io.StringIO()):
-            res = run._bench_one("fake-model.gguf", [], [], None, 8999)
+            res = run._bench_one("fake-model.gguf", [], None, 8999)
         self.assertEqual(res["environment"], self.KNOWN)
         # Additive only: the pre-existing metadata keys are untouched.
         self.assertIn("model_config_flags", res)
@@ -701,7 +701,7 @@ class TestRunsCLI(unittest.TestCase):
              mock.patch.object(run, "warmup", return_value=[0.1, 0.1, 0.1]), \
              mock.patch.object(G_mod, "grade_tools", CaptureTools().grade_tools), \
              contextlib.redirect_stderr(io.StringIO()):
-            run._bench_one("fake-model.gguf", [], ["tools"], None, 8999, runs=3)
+            run._bench_one("fake-model.gguf", ["tools"], None, 8999, runs=3)
         self.assertEqual(captured_runs, [3])
 
 
