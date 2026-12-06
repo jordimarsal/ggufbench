@@ -132,6 +132,10 @@ ALLOWED_MODEL_FLAGS = {
     "--n-gpu-layers", "-ngl",
     "--tensor-split", "--split-mode",
     "--main-gpu",
+    # MoE expert placement: -ot ".ffn_.*_exps.=CPU" keeps the expert FFN weights
+    # in system RAM (MoE 3B-active models read them at RAM bandwidth anyway) and
+    # frees VRAM for the KV cache. It is the model's declared memory layout.
+    "-ot", "--override-tensor",
     # attention / cache
     "--flash-attn", "--load-mode",
     "--cache-bias", "--cache-type-k", "--cache-type-v",
